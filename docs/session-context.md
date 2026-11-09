@@ -1,9 +1,18 @@
 # Qualume — Session Handoff (2026-11-04, lifecycle gaps closed: niche-scoping, model persistence, run_batch scoring)
 
 ## Start here next session
-Read this file first, not chat history. Most recent section is at the TOP — see
-"2026-11-09: orchestration split (annotation/discovery/training) — shipped,
-one real gap found" below for the latest state.
+Read this file first, not chat history. Most recent section is at the TOP.
+
+**IMMEDIATE NEXT ACTION**: Execute
+`.hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md` — a tightly
+scoped plan (single item, target <100K tokens) to split visual embedding out of
+the live discovery loop into an opt-in backfill script, per the user's explicit
+2026-11-09 decision (keep transcript embedding live/free, make visual embedding
+manual-only). The 3-option "decide how to handle the backlog" framing from the
+2026-11-09 entry below is RESOLVED — don't re-litigate it, the plan has the
+settled decision. Also read `qualume-pipeline-orchestration` skill's "MANDATORY:
+Session-Cost Discipline" section first — prior sessions on this exact codebase
+have blown past 150-200K tokens on unnecessary live verification loops.
 
 ## 2026-11-09: orchestration split (annotation/discovery/training) — shipped, one real gap found
 
