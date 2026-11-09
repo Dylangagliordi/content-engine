@@ -30,6 +30,7 @@ from qualume.orchestrate import (
     find_pending_annotation,
     find_pending_classification,
     find_pending_content_type_classification,
+    run_annotation_cycle,
     run_ingestion_cycle,
 )
 
@@ -214,7 +215,7 @@ def test_find_pending_content_type_classification_returns_tiktok_items_with_dna_
     assert item_already_classified not in pending
 
 
-def test_run_ingestion_cycle_chains_all_six_stages_and_reports_each(fake_account):
+def test_run_annotation_cycle_chains_all_stages_and_reports_each(fake_account):
     account_id, handle = fake_account
 
     with patch("qualume.orchestrate.run_poll_cycle") as mock_poll, \
@@ -224,13 +225,7 @@ def test_run_ingestion_cycle_chains_all_six_stages_and_reports_each(fake_account
          patch("qualume.orchestrate.classify_and_store_content_type") as mock_classify_ctype, \
          patch("qualume.orchestrate.find_pending_annotation") as mock_find_ann, \
          patch("qualume.orchestrate.find_pending_classification") as mock_find_cls, \
-         patch("qualume.orchestrate.find_pending_content_type_classification") as mock_find_ctype, \
-         patch("qualume.orchestrate.list_distinct_niches") as mock_niches, \
-         patch("qualume.orchestrate.run_mining_pass") as mock_mining, \
-         patch("qualume.orchestrate.run_cluster_pass") as mock_cluster, \
-         patch("qualume.orchestrate.run_visual_cluster_pass") as mock_visual_cluster, \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
+         patch("qualume.orchestrate.find_pending_content_type_classification") as mock_find_ctype:
 
         mock_poll.return_value = {"accounts_polled": 1, "new_videos": 2, "refreshed_snapshots": 0}
         mock_download.return_value = {"downloaded": 2, "failed": 0, "already_had_path": 0}
@@ -240,21 +235,8 @@ def test_run_ingestion_cycle_chains_all_six_stages_and_reports_each(fake_account
         mock_classify.side_effect = ["copy-a", "copy-b"]
         mock_find_ctype.return_value = ["item-a", "item-b"]
         mock_classify_ctype.side_effect = ["item-a", "item-b"]
-        mock_niches.return_value = ["fitness/workout content"]
-        mock_mining.return_value = {
-            "tested": 5, "proposed_or_refreshed": 2,
-            "skipped_not_significant": 3, "retired": 0, "errors": [],
-        }
-        mock_cluster.return_value = {
-            "embedding": {"succeeded": 3, "failed": 0},
-            "clustering": {"n_total": 70, "proposed": 1, "retired": 0},
-        }
-        mock_visual_cluster.return_value = {
-            "embedding": {"succeeded": 2, "failed": 0, "skipped_no_video": 0},
-            "clustering": {"n_total": 50, "proposed": 1, "retired": 0},
-        }
 
-        result = run_ingestion_cycle()
+        result = run_annotation_cycle()
 
     assert result["poll"] == mock_poll.return_value
     assert result["download"] == mock_download.return_value
@@ -264,260 +246,35 @@ def test_run_ingestion_cycle_chains_all_six_stages_and_reports_each(fake_account
     assert result["classification"]["failed"] == 0
     assert result["content_type_classification"]["succeeded"] == 2
     assert result["content_type_classification"]["failed"] == 0
-    # NICHE-SCOPED shape (real fix, 2026-11-04): each pass is now called
-    # ONCE PER REAL NICHE, not once unscoped across all niches pooled.
-    assert result["mining"]["niches_processed"] == 1
-    assert result["mining"]["by_niche"]["fitness/workout content"] == mock_mining.return_value
-    mock_mining.assert_called_once_with(applies_to_workflow_type="tiktok_reels", niche="fitness/workout content")
-    assert result["clustering"]["niches_processed"] == 1
-    assert result["clustering"]["by_niche"]["fitness/workout content"] == mock_cluster.return_value
-    mock_cluster.assert_called_once_with(applies_to_workflow_type="tiktok_reels", niche="fitness/workout content")
-    assert result["visual_clustering"]["niches_processed"] == 1
-    assert result["visual_clustering"]["by_niche"]["fitness/workout content"] == mock_visual_cluster.return_value
-    mock_visual_cluster.assert_called_once_with(
-        applies_to_workflow_type="tiktok_reels", niche="fitness/workout content"
-    )
+    # Real proof of the 2026-11-08 orchestration split: this cycle has
+    # NO mining/clustering/anomaly/tiers keys at all anymore — those
+    # moved to run_discovery_cycle (see test_orchestrate_discovery.py),
+    # which runs on its own independent schedule/lock.
+    assert "mining" not in result
+    assert "clustering" not in result
+    assert "visual_clustering" not in result
+    assert "anomaly_detection" not in result
+    assert "performance_tiers" not in result
 
 
-def test_run_ingestion_cycle_isolates_a_whole_mining_stage_failure():
-    """A mining-pass failure (e.g. a transient DB hiccup across the whole
-    stage) must not be fatal to the cycle's result — same whole-stage
-    isolation discipline as poll/download/annotation/classification.
-    NICHE-SCOPED shape: isolation now happens PER NICHE inside
-    mining['by_niche'], not as a single top-level mining['error']."""
-    with patch("qualume.orchestrate.run_poll_cycle") as mock_poll, \
-         patch("qualume.orchestrate.download_pending_videos") as mock_download, \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass") as mock_mining, \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_poll.return_value = {}
-        mock_download.return_value = {}
-        mock_mining.side_effect = RuntimeError("simulated mining failure")
-
-        result = run_ingestion_cycle()
-
-    assert result["mining"]["by_niche"]["fitness/workout content"]["error"] is not None
-    assert "simulated mining failure" in result["mining"]["by_niche"]["fitness/workout content"]["error"]
-
-
-def test_run_ingestion_cycle_calls_cluster_pass_as_its_6th_stage():
+def test_run_ingestion_cycle_is_a_thin_alias_for_run_annotation_cycle(fake_account):
+    """Backward-compat guarantee: run_ingestion_cycle (deprecated name)
+    must keep working for any caller that hasn't repointed to
+    run_annotation_cycle yet — same real behavior, just the old name."""
     with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
          patch("qualume.orchestrate.download_pending_videos", return_value={}), \
          patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
          patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass") as mock_cluster, \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_cluster.return_value = {
-            "embedding": {"succeeded": 3, "failed": 0},
-            "clustering": {"n_total": 70, "proposed": 1, "retired": 0},
-        }
+         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]):
 
         result = run_ingestion_cycle()
 
-    assert result["clustering"]["by_niche"]["fitness/workout content"] == mock_cluster.return_value
-    mock_cluster.assert_called_once_with(applies_to_workflow_type="tiktok_reels", niche="fitness/workout content")
+    assert "poll" in result
+    assert "annotation" in result
+    assert "mining" not in result
 
 
-def test_run_ingestion_cycle_isolates_a_whole_clustering_stage_failure():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass") as mock_cluster, \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_cluster.side_effect = RuntimeError("simulated Voyage outage")
-
-        result = run_ingestion_cycle()
-
-    assert result["clustering"]["by_niche"]["fitness/workout content"]["error"] is not None
-    assert "simulated Voyage outage" in result["clustering"]["by_niche"]["fitness/workout content"]["error"]
-
-
-def test_run_ingestion_cycle_calls_visual_cluster_pass_as_its_7th_stage():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass") as mock_visual_cluster, \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_visual_cluster.return_value = {
-            "embedding": {"succeeded": 2, "failed": 0, "skipped_no_video": 0},
-            "clustering": {"n_total": 50, "proposed": 1, "retired": 0},
-        }
-
-        result = run_ingestion_cycle()
-
-    assert result["visual_clustering"]["by_niche"]["fitness/workout content"] == mock_visual_cluster.return_value
-    mock_visual_cluster.assert_called_once_with(
-        applies_to_workflow_type="tiktok_reels", niche="fitness/workout content"
-    )
-
-
-def test_run_ingestion_cycle_isolates_a_whole_visual_clustering_stage_failure():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass") as mock_visual_cluster, \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_visual_cluster.side_effect = RuntimeError("simulated Voyage multimodal outage")
-
-        result = run_ingestion_cycle()
-
-    assert result["visual_clustering"]["by_niche"]["fitness/workout content"]["error"] is not None
-    assert "simulated Voyage multimodal outage" in result["visual_clustering"]["by_niche"]["fitness/workout content"]["error"]
-
-
-def test_run_ingestion_cycle_calls_anomaly_detection_as_its_8th_stage():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies") as mock_anomaly, \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_anomaly.return_value = {
-            "status": "ok", "n_items": 50, "viral_outliers": [], "underperformer_outliers": [],
-        }
-
-        result = run_ingestion_cycle()
-
-    assert result["anomaly_detection"]["by_niche"]["fitness/workout content"] == mock_anomaly.return_value
-    mock_anomaly.assert_called_once_with(niche="fitness/workout content")
-
-
-def test_run_ingestion_cycle_isolates_a_whole_anomaly_detection_stage_failure():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies") as mock_anomaly, \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        mock_anomaly.side_effect = RuntimeError("simulated IsolationForest failure")
-
-        result = run_ingestion_cycle()
-
-    assert result["anomaly_detection"]["by_niche"]["fitness/workout content"]["error"] is not None
-    assert "simulated IsolationForest failure" in result["anomaly_detection"]["by_niche"]["fitness/workout content"]["error"]
-
-
-def test_run_ingestion_cycle_calls_performance_tiers_as_its_9th_stage():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers") as mock_tiers:
-
-        mock_tiers.return_value = {"status": "ok", "n_clusters": 3, "tiers": []}
-
-        result = run_ingestion_cycle()
-
-    assert result["performance_tiers"]["by_niche"]["fitness/workout content"] == mock_tiers.return_value
-    mock_tiers.assert_called_once_with(niche="fitness/workout content")
-
-
-def test_run_ingestion_cycle_isolates_a_whole_performance_tiers_stage_failure():
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=["fitness/workout content"]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers") as mock_tiers:
-
-        mock_tiers.side_effect = RuntimeError("simulated KMeans failure")
-
-        result = run_ingestion_cycle()
-
-    assert result["performance_tiers"]["by_niche"]["fitness/workout content"]["error"] is not None
-    assert "simulated KMeans failure" in result["performance_tiers"]["by_niche"]["fitness/workout content"]["error"]
-
-
-def test_run_ingestion_cycle_processes_multiple_real_niches_independently():
-    """Real multi-niche shape: with 2+ real niches present, each gets its
-    OWN scoped call — one niche's result/failure must not affect another's,
-    same per-item isolation discipline as annotation/classification."""
-    with patch("qualume.orchestrate.run_poll_cycle", return_value={}), \
-         patch("qualume.orchestrate.download_pending_videos", return_value={}), \
-         patch("qualume.orchestrate.find_pending_annotation", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_classification", return_value=[]), \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches",
-               return_value=["fitness/workout content", "food/cooking/recipe content"]), \
-         patch("qualume.orchestrate.run_mining_pass") as mock_mining, \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
-
-        def mining_side_effect(applies_to_workflow_type, niche):
-            if niche == "fitness/workout content":
-                raise RuntimeError("fitness mining failed")
-            return {"tested": 3, "proposed_or_refreshed": 1}
-        mock_mining.side_effect = mining_side_effect
-
-        result = run_ingestion_cycle()
-
-    assert result["mining"]["niches_processed"] == 2
-    assert "error" in result["mining"]["by_niche"]["fitness/workout content"]
-    assert result["mining"]["by_niche"]["food/cooking/recipe content"] == {
-        "tested": 3, "proposed_or_refreshed": 1,
-    }
-
-
-def test_run_ingestion_cycle_isolates_one_annotation_failure_from_others(fake_account):
+def test_run_annotation_cycle_isolates_one_annotation_failure_from_others(fake_account):
     with patch("qualume.orchestrate.run_poll_cycle") as mock_poll, \
          patch("qualume.orchestrate.download_pending_videos") as mock_download, \
          patch("qualume.orchestrate.annotate_and_store") as mock_annotate, \
@@ -525,13 +282,7 @@ def test_run_ingestion_cycle_isolates_one_annotation_failure_from_others(fake_ac
          patch("qualume.orchestrate.classify_and_store_content_type") as mock_classify_ctype, \
          patch("qualume.orchestrate.find_pending_annotation") as mock_find_ann, \
          patch("qualume.orchestrate.find_pending_classification") as mock_find_cls, \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=[]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
+         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]):
 
         mock_poll.return_value = {}
         mock_download.return_value = {}
@@ -544,14 +295,14 @@ def test_run_ingestion_cycle_isolates_one_annotation_failure_from_others(fake_ac
         mock_annotate.side_effect = annotate_side_effect
         mock_find_cls.return_value = []
 
-        result = run_ingestion_cycle()
+        result = run_annotation_cycle()
 
     assert result["annotation"]["succeeded"] == 2
     assert result["annotation"]["failed"] == 1
     assert "item-bad" in str(result["annotation"]["errors"])
 
 
-def test_run_ingestion_cycle_isolates_one_classification_failure_from_others(fake_account):
+def test_run_annotation_cycle_isolates_one_classification_failure_from_others(fake_account):
     with patch("qualume.orchestrate.run_poll_cycle") as mock_poll, \
          patch("qualume.orchestrate.download_pending_videos") as mock_download, \
          patch("qualume.orchestrate.annotate_and_store") as mock_annotate, \
@@ -559,13 +310,7 @@ def test_run_ingestion_cycle_isolates_one_classification_failure_from_others(fak
          patch("qualume.orchestrate.classify_and_store_content_type") as mock_classify_ctype, \
          patch("qualume.orchestrate.find_pending_annotation") as mock_find_ann, \
          patch("qualume.orchestrate.find_pending_classification") as mock_find_cls, \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=[]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
+         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]):
 
         mock_poll.return_value = {}
         mock_download.return_value = {}
@@ -578,13 +323,13 @@ def test_run_ingestion_cycle_isolates_one_classification_failure_from_others(fak
             return f"copy-{item_id}"
         mock_classify.side_effect = classify_side_effect
 
-        result = run_ingestion_cycle()
+        result = run_annotation_cycle()
 
     assert result["classification"]["succeeded"] == 1
     assert result["classification"]["failed"] == 1
 
 
-def test_run_ingestion_cycle_continues_past_a_failed_poll_or_download_stage():
+def test_run_annotation_cycle_continues_past_a_failed_poll_or_download_stage():
     """A poll or download failure (e.g. TikTok temporarily blocking) must
     not prevent annotation/classification from running on whatever
     videos ARE already downloaded — same per-stage isolation as
@@ -596,20 +341,14 @@ def test_run_ingestion_cycle_continues_past_a_failed_poll_or_download_stage():
          patch("qualume.orchestrate.classify_and_store_content_type") as mock_classify_ctype, \
          patch("qualume.orchestrate.find_pending_annotation") as mock_find_ann, \
          patch("qualume.orchestrate.find_pending_classification") as mock_find_cls, \
-         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]), \
-         patch("qualume.orchestrate.list_distinct_niches", return_value=[]), \
-         patch("qualume.orchestrate.run_mining_pass", return_value={}), \
-         patch("qualume.orchestrate.run_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.run_visual_cluster_pass", return_value={}), \
-         patch("qualume.orchestrate.detect_anomalies", return_value={}), \
-         patch("qualume.orchestrate.compute_performance_tiers", return_value={}):
+         patch("qualume.orchestrate.find_pending_content_type_classification", return_value=[]):
 
         mock_poll.side_effect = RuntimeError("simulated poll failure")
         mock_download.return_value = {"downloaded": 0, "failed": 0, "already_had_path": 0}
         mock_find_ann.return_value = []
         mock_find_cls.return_value = []
 
-        result = run_ingestion_cycle()
+        result = run_annotation_cycle()
 
     assert result["poll"]["error"] is not None
     assert result["download"] == {"downloaded": 0, "failed": 0, "already_had_path": 0}

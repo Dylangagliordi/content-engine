@@ -10,65 +10,43 @@ learn.training_data.fetch_training_rows_pooled / learn.prediction's
 contribute to ONE shared model instead of each niche needing its own
 50-row floor in isolation.
 
-Run this periodically (manually, or wire into a cron/scheduled job
-later) to keep the saved pooled model fresh as new annotated data
-accumulates - predict_performance_for_annotation / run_batch scoring
-load whatever was last saved here, they don't retrain on demand.
+Thin CLI wrapper (2026-11-08 orchestration split) around
+learn.train_pooled_predictor.train_and_save_pooled_predictor - the real
+logic lives there now so the SAME function can be called both from this
+manual script AND from orchestrate.py's scheduled run_training_cycle,
+without duplicating the training/saving logic in two places.
 
-Trains THREE models on the identical pooled feature matrix via
-learn.ensemble_models.train_ensemble: RandomForestRegressor (primary,
-persisted via model_persistence.save_pooled_predictor exactly as
-before), plus GradientBoostingRegressor and MLPRegressor as second
-opinions (gb_model/mlp_model land inside the same saved dict - see
-ensemble_models.train_ensemble's own docstring for why these are kept
-as corroborating signal, not a replacement for RandomForest).
+Run this manually any time you want a fresh pooled model right now -
+run_training_cycle (via server.py's /run-training-cycle, on its own
+n8n schedule) now also calls the same function periodically, so this
+script is for ad-hoc/manual runs, not the only way the model gets
+retrained.
 """
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from qualume.learn.ensemble_models import train_ensemble
-from qualume.learn.model_persistence import save_pooled_predictor
-from qualume.learn.prediction import feature_importance
-from qualume.learn.training_data import fetch_training_rows_pooled
-
-MIN_SAMPLE_SIZE = 50
+from qualume.learn.train_pooled_predictor import train_and_save_pooled_predictor
 
 
 def main():
-    # active_only is not a concept here the way it is for
-    # list_distinct_niches(active_only=...) in the old per-niche loop -
-    # fetch_training_rows_pooled(niches=None) already pulls every real
-    # niche with annotated+baselined data regardless of whether its
-    # account is still actively polled today, same "already-collected
-    # history stays valid" reasoning as the old per-niche script had.
     print("Fetching pooled training rows across every real niche...")
-    rows = fetch_training_rows_pooled(niches=None)
-    print(f"Pooled rows: {len(rows)}")
+    result = train_and_save_pooled_predictor()
 
-    if len(rows) < MIN_SAMPLE_SIZE:
-        print(f"FAILED: only {len(rows)} real rows, below the {MIN_SAMPLE_SIZE}-row floor. "
-              f"Not saving a model trained on too little data.")
+    if result["status"] == "insufficient_data":
+        print(f"FAILED: only {result['n_training_rows']} real rows, below the "
+              f"50-row floor. Not saving a model trained on too little data.")
         return
 
-    niches_represented = sorted({ann.get("niche") for ann, _ in rows if ann.get("niche")})
-    print(f"Niches represented: {len(niches_represented)}")
+    print(f"Pooled rows: {result['n_training_rows']}")
+    print(f"Niches represented: {result['n_niches_represented']}")
+    print(f"[{result['elapsed_seconds']}s] Trained + saved pooled predictor -> data/models/pooled_predictor.joblib")
+    print(f"  RandomForest: real model, {'GB' if result['has_gb_model'] else 'no GB'}, "
+          f"{'MLP' if result['has_mlp_model'] else 'no MLP (below MIN_ROWS_FOR_MLP)'}")
 
-    t0 = time.time()
-    trained = train_ensemble(rows, min_sample_size=MIN_SAMPLE_SIZE)
-    elapsed = time.time() - t0
-
-    path = save_pooled_predictor(trained, n_training_rows=len(rows), niches_represented=niches_represented)
-    print(f"[{elapsed:.1f}s] Trained + saved pooled predictor -> {path}")
-
-    print(f"  RandomForest: real model, {('GB' if trained.get('gb_model') else 'no GB')}, "
-          f"{('MLP' if trained.get('mlp_model') else 'no MLP (below MIN_ROWS_FOR_MLP)')}")
-
-    fi = feature_importance(trained, top_n=10)
     print("\nTop 10 features (RandomForest importance):")
-    for f in fi:
+    for f in result["top_features"]:
         print(f"  {f['feature']}: {f['pct']}%")
 
 

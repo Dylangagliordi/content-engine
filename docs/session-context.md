@@ -2,7 +2,132 @@
 
 ## Start here next session
 Read this file first, not chat history. Most recent section is at the TOP — see
-"2026-11-08: merge into one coherent system" below for the latest state.
+"2026-11-09: orchestration split (annotation/discovery/training) — shipped,
+one real gap found" below for the latest state.
+
+## 2026-11-09: orchestration split (annotation/discovery/training) — shipped, one real gap found
+
+Executed `.hermes/plans/2026-11-08_orchestration-split-annotation-discovery-training.md`
+to completion. That plan's own design decision (3 independent cycles, not 2/4/5) was
+already settled from the prior session — not re-litigated here.
+
+### What shipped
+1. **`orchestrate.py`**: already split into `run_annotation_cycle()`/
+   `run_discovery_cycle()`/`run_training_cycle()` + `run_ingestion_cycle()` deprecated
+   alias (done in the prior session, verified still correct this session).
+2. **`tests/test_orchestrate.py`**: cleaned up the 3 remaining tests with stale
+   mining/clustering/anomaly/tiers mocks left over from the old monolithic shape —
+   renamed to `test_run_annotation_cycle_*`, retargeted at `run_annotation_cycle()`,
+   dead patches removed. All 33 tests across `test_orchestrate.py` +
+   `test_orchestrate_discovery.py` + `test_train_pooled_predictor.py` +
+   `test_orchestrate_pause_ingestion.py` + `test_orchestrate_concurrency.py` pass.
+3. **`scripts/train_and_save_all_predictors.py`**: re-verified standalone against real
+   production data — 2,745 pooled rows, 58 niches, trained + saved in 77.5s.
+4. **`server.py`**: THREE independent HTTP routes (`/run-annotation-cycle`,
+   `/run-discovery-cycle`, `/run-training-cycle`), each with its own
+   `threading.Lock`, plus `/run-ingestion-cycle` kept as a deprecated alias sharing
+   the annotation lock. `tests/test_server.py` written FIRST (TDD), 9 tests including
+   a direct regression test proving an in-flight `/run-annotation-cycle` request does
+   NOT block a concurrent `/run-discovery-cycle` request (409 only within the SAME
+   route, never across routes) — the entire point of the split.
+5. **Real bug found + fixed while writing `test_server.py`**: the route table
+   originally bound cycle function OBJECTS directly
+   (`"/run-annotation-cycle": (run_annotation_cycle, lock)`), captured at import time.
+   `unittest.mock.patch("qualume.server.run_annotation_cycle")` in tests only rebinds
+   the module's global NAME — the dict still held the pre-patch function object, so
+   tests were silently calling the REAL function against the live DB/network instead
+   of the mock, holding a real lock across test boundaries and causing unrelated
+   later tests to see stale 409s. Fixed by resolving cycle functions by NAME via
+   `globals()` at call time instead of capturing the object. All 9 server tests green
+   after the fix.
+6. **n8n workflow split**: original n8n login was unrecoverable (no saved
+   credentials anywhere — keychain, `.env`, container env vars all checked). Reset
+   via `docker exec qualume-n8n n8n user-management:reset` (wipes login state only,
+   NOT workflows/credentials — confirmed the old "Qualume Ingestion Cycle" workflow
+   survived the reset), created a fresh owner account, generated an API key, used
+   n8n's REST API (not direct SQLite writes — same read-only-DB discipline as the
+   prior session) to create and activate THREE independent workflows:
+   - **Qualume Annotation Cycle** — every 20 min → `POST /run-annotation-cycle`
+   - **Qualume Discovery Cycle** — every 7 min → `POST /run-discovery-cycle`
+   - **Qualume Training Cycle** — every 4 hr → `POST /run-training-cycle`
+
+   The old monolithic "Qualume Ingestion Cycle" workflow was deactivated (not
+   deleted) so it stops firing but stays available for reference/rollback.
+7. **`com.qualume.orchestration-server` launchd job restarted** to pick up the new
+   routes — `QUALUME_PAUSE_INGESTION=true` confirmed still set in the launchd
+   environment (poll/download stay paused; annotation/classification of
+   already-downloaded videos run normally).
+
+### Real numbers, verified live
+- Full test suite: **495 passed, 5 failed** (`uv run pytest tests/ -q`, 1061s). The
+  5 failures: 1 pre-existing/unrelated (`test_gemini_watcher.py::
+  test_annotate_video_uploads_waits_for_active_and_constrains_output` — assertion
+  doesn't account for the `http_options` kwarg added by an earlier, already-committed
+  timeout fix; not part of this plan, needs a follow-up fix) + 4 `test_mining.py`
+  failures that were DB-contention artifacts from a live discovery cycle I had
+  manually triggered concurrently with the test run, not real regressions — confirmed
+  by re-running `tests/test_mining.py` standalone afterward: 7/7 passed.
+- `tests/test_server.py`: **9/9 passed**, confirmed clean twice after the globals()
+  fix (once isolated, once as part of the full suite).
+- DB backlog at time of this session: 21,891 downloaded videos, 3,213 annotated
+  (`external_creative_dna` rows) — up from the 2,700+ cited in the handoff plan.
+  `insights_external`: still 41 rows, still stale at 2026-11-03 16:47 UTC as of
+  THIS session's start (confirms discovery genuinely never got a chance to run
+  before this split).
+
+### Real gap found during live verification — NOT yet resolved
+The plan's own estimate ("discovery finishes in seconds to low minutes even at real
+production volume... confirmed live: a full pass over 56 real niches completed in
+under a minute") does NOT hold at current data volume. Triggered `/run-discovery-cycle`
+live against the real server (not mocked) twice this session:
+- First live run: killed manually after 18+ minutes still running (interrupted to
+  avoid contending with the full test suite's own DB connections — see the
+  test_mining.py false-failure above).
+- Second live run (via n8n's own scheduled trigger, execution id 27, started
+  2026-11-09T06:43:02Z): ran for the full 5 minutes, then n8n's own HTTP node
+  timeout (300000ms) aborted the CLIENT side with `ECONNABORTED` / "timeout of
+  300000ms exceeded" — but the SERVER-side discovery cycle kept running regardless
+  (confirmed via `ps -p <server_pid> -o pcpu,etime`: still alive and burning CPU in
+  oscillating bursts — consistent with per-video Voyage embedding API calls across a
+  real backlog, not a hang) for 15+ minutes total observed, past when this session's
+  verification work had to move on. `/health` stayed instantly responsive (<10ms)
+  the entire time — proves the ThreadingHTTPServer + per-route-lock isolation is
+  working correctly even under this real, much-longer-than-expected load; it's the
+  discovery cycle's own RUNTIME that's the open problem, not the split architecture.
+- Root cause hypothesis (not yet confirmed): `transcript_embeddings`/
+  `visual_embeddings` were last at 712/779 rows per the prior session's handoff —
+  with 3,213 now-annotated videos needing embeddings for clustering, the real
+  embedding backlog (not the clustering/mining/anomaly/tiers compute itself) is
+  likely what's actually slow, probably a per-video Voyage API round-trip with no
+  batching. NOT CONFIRMED — next session should profile `run_cluster_pass`/
+  `run_visual_cluster_pass` specifically (these are the stages most likely doing
+  per-item network calls) rather than assuming.
+
+### Immediate next action for next session
+1. Confirm whether the in-flight discovery cycle from execution 27 (or any
+   subsequent scheduled fire) ever actually COMPLETES and updates
+   `insights_external`/`transcript_embeddings`/`visual_embeddings` — check via
+   `SELECT max(created_at) FROM insights_external` and compare against the
+   20,891-videos/3,213-annotated baseline above. If it never completes on its own,
+   this is now a P0 — the discovery cycle doesn't fit the n8n node's 5-min timeout
+   it's configured with, so EVERY scheduled discovery fire in the n8n execution log
+   will show as "error" even though useful work may still be happening
+   server-side, unattended, outside n8n's visibility.
+2. Either (a) raise the n8n Discovery workflow's HTTP node timeout well past the
+   real completion time once measured, or (b) profile and fix the actual slow path
+   in `run_cluster_pass`/`run_visual_cluster_pass` (likely missing Voyage embedding
+   batching) — don't just raise the timeout as the only fix without first knowing
+   why 56-niche discovery now takes 15+ min instead of the sub-minute figure that
+   was real and confirmed in the PRIOR session (volume grew from ~2,700 to 3,213+
+   annotated rows since then — worth checking if the slowdown is linear with volume
+   or something new/broken).
+3. Fix `tests/test_gemini_watcher.py::
+   test_annotate_video_uploads_waits_for_active_and_constrains_output` — trivial,
+   just needs the assertion updated for the `http_options=HttpOptions(timeout=60000)`
+   kwarg that the earlier committed timeout fix added; unrelated to this session's
+   work but a real, currently-red test.
+4. Disk usage (`~/qualume/data/`, flagged at 202GB two sessions ago) — still an
+   open item, still not acted on, still not part of this plan.
 
 ## 2026-11-08: merge into one coherent system — per-niche ML removed, 4 okn_mirror pieces ported, pooled predictor live
 

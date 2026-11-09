@@ -27,6 +27,7 @@ from qualume.learn.performance_tiers import compute_performance_tiers
 from qualume.learn.run_cluster_pass import run_cluster_pass
 from qualume.learn.run_mining_pass import run_mining_pass
 from qualume.learn.run_visual_cluster_pass import run_visual_cluster_pass
+from qualume.learn.train_pooled_predictor import train_and_save_pooled_predictor
 from qualume.poll_tiktok_watchlist import run_poll_cycle
 
 # Real concurrency (added 2026-10-30, per user's explicit request to reach
@@ -229,40 +230,72 @@ def _run_stage_over_items(items: list[str], fn, max_workers: int = 1) -> dict:
 
 
 def run_ingestion_cycle() -> dict:
-    """Run one full cycle. Returns a dict with one key per stage
-    (poll/download/annotation/classification/mining/clustering); a stage that raised
-    entirely (not a per-item failure, a whole-stage failure, e.g.
-    run_poll_cycle itself raising) is recorded as {"error": "..."} for
-    that stage rather than aborting the remaining stages — whatever
-    videos are ALREADY downloaded should still get annotated/classified
-    even if this cycle's poll attempt failed outright.
+    """Run one full annotation cycle. Returns a dict with one key per
+    stage (poll/download/annotation/classification/content_type_classification).
 
-    Mining is the 5th stage (added 2026-10-30): turns the same cycle that
-    just ingested new external data into the trigger for re-running Part
-    5b's statistical pass over the WHOLE dataset (not just what's new this
-    cycle — the pattern-mining primitives always query everything with
-    performance data, same as a manual run). learn.run_mining_pass is
-    itself idempotent on repeat calls (upsert keyed on stable identity,
-    not a blind insert), so running it every 6 hours alongside ingestion
-    is safe and is what actually keeps insights_external current as the
-    dataset grows, instead of needing someone to remember to run it by
-    hand."""
+    DEPRECATED NAME, kept as a thin alias (2026-11-08 orchestration
+    split — see run_annotation_cycle/run_discovery_cycle/
+    run_training_cycle below): this function used to also run mining/
+    clustering/visual_clustering/anomaly_detection/performance_tiers in
+    the SAME call, behind the SAME lock, as annotation/classification.
+    Real problem that forced the split: annotation is I/O-bound on
+    Gemini and, with a real 19K+-video backlog, can take 1-2 DAYS to
+    drain; discovery (mining/clustering/anomaly/tiers) is pure local
+    CPU work on whatever's ALREADY annotated and finishes in seconds —
+    but because both lived behind one lock in one sequential function,
+    discovery sat completely idle behind the annotation backlog instead
+    of mining the 2,700+ already-annotated rows that existed RIGHT NOW.
+    "Every part of this machine should always be working" (explicit
+    user decision, 2026-11-08) required giving annotation and discovery
+    independent schedules/locks so a slow annotation backlog never
+    blocks discovery (or vice versa — a Voyage/sklearn hiccup in
+    discovery must never block annotation throughput either).
+
+    This function is now exactly run_annotation_cycle() — see that
+    function's own docstring. Kept under its original name so any
+    external caller (tests, a stale n8n node not yet repointed) that
+    still imports run_ingestion_cycle keeps working unchanged. New
+    code/new n8n triggers should call run_annotation_cycle and
+    run_discovery_cycle separately, on independent schedules, via
+    server.py's /run-annotation-cycle and /run-discovery-cycle
+    endpoints."""
+    return run_annotation_cycle()
+
+
+def run_annotation_cycle() -> dict:
+    """Run one full ANNOTATION cycle: poll -> download -> annotate ->
+    classify -> classify content_type. Returns a dict with one key per
+    stage; a stage that raised entirely (not a per-item failure, a
+    whole-stage failure, e.g. run_poll_cycle itself raising) is recorded
+    as {"error": "..."} for that stage rather than aborting the
+    remaining stages — whatever videos are ALREADY downloaded should
+    still get annotated/classified even if this cycle's poll attempt
+    failed outright.
+
+    Split from the old run_ingestion_cycle (2026-11-08, see that
+    function's deprecation docstring for the full reasoning) —
+    I/O-bound on Gemini/Claude, genuinely independent of discovery
+    (mining/clustering/anomaly/tiers), which now runs on its OWN
+    schedule via run_discovery_cycle, not behind this cycle's lock.
+    server.py gives this its own _annotation_cycle_lock so a long
+    annotation run (hours, at real backlog volume) never blocks a
+    concurrent discovery cycle request, and vice versa."""
     result: dict = {}
 
     import os
 
     # Real user decision 2026-11-01 ("stop downloading"): pause poll +
     # download permanently until explicitly re-enabled, while
-    # annotation/classification/mining/clustering keep running on
-    # whatever's already downloaded. Real reason: at the time this was
-    # added, ~9755 videos were already downloaded but only ~10% had been
-    # annotated — annotation throughput, not download volume, was the
-    # actual bottleneck, so growing the download backlog further was
-    # actively unhelpful. Checked live via env var (not a code comment
-    # someone has to remember to revert), same "read live, don't
-    # hardcode a decision" discipline as DNA_ANALYSIS_PROMPT_VERSION.
-    # Opt-in: unset (the default) means poll/download run exactly as
-    # before, no silent new default for every existing deployment.
+    # annotation/classification keep running on whatever's already
+    # downloaded. Real reason: at the time this was added, ~9755 videos
+    # were already downloaded but only ~10% had been annotated —
+    # annotation throughput, not download volume, was the actual
+    # bottleneck, so growing the download backlog further was actively
+    # unhelpful. Checked live via env var (not a code comment someone
+    # has to remember to revert), same "read live, don't hardcode a
+    # decision" discipline as DNA_ANALYSIS_PROMPT_VERSION. Opt-in: unset
+    # (the default) means poll/download run exactly as before, no
+    # silent new default for every existing deployment.
     if os.environ.get("QUALUME_PAUSE_INGESTION"):
         result["poll"] = {"skipped": "QUALUME_PAUSE_INGESTION is set"}
         result["download"] = {"skipped": "QUALUME_PAUSE_INGESTION is set"}
@@ -310,25 +343,46 @@ def run_ingestion_cycle() -> dict:
     except Exception as e:
         result["content_type_classification"] = {"error": f"{type(e).__name__}: {e}"}
 
+    return result
+
+
+def run_discovery_cycle() -> dict:
+    """Run one full DISCOVERY cycle: mining -> clustering -> visual
+    clustering -> anomaly detection -> performance tiering, each
+    niche-scoped (outlier-ness/cluster-membership/mining claims are all
+    inherently peer-relative — pooling across niches would be
+    semantically meaningless, not just noisier, same reasoning
+    documented in each stage's own module).
+
+    Split from the old run_ingestion_cycle (2026-11-08) specifically so
+    THIS cycle runs on its OWN fast, frequent schedule, independent of
+    annotation's multi-hour-to-multi-day backlog drain time — discovery
+    is pure local CPU work (scikit-learn, no network calls except
+    Voyage for stored-embedding clustering) over whatever's ALREADY
+    annotated, and genuinely finishes in seconds to low minutes even at
+    real production volume (confirmed live: a full pass over 56 real
+    niches completed in under a minute during this session's testing).
+    Running it every few minutes instead of waiting behind annotation
+    means insights_external/clusters/anomalies/tiers stay current with
+    whatever's been annotated SO FAR, not stale for days at a time.
+
+    Each stage keeps its own try/except at the OUTER (whole-stage) level
+    plus per-niche isolation inside — identical shape/reasoning to the
+    original run_ingestion_cycle: a Voyage outage in clustering must
+    never block mining, anomaly detection, or tiering, and one niche's
+    failure in any stage must never block another niche's result in
+    that same stage."""
+    result: dict = {}
+
     try:
-        # tiktok_reels is the only real workflow_type with external data
-        # today (watched_accounts is TikTok-only so far) — hardcoded here,
-        # not read from anywhere dynamic, same as run_batch.py's own
-        # workflow_type handling; becomes a real parameter the day a
-        # second external-reading workflow (e.g. Instagram) exists.
-        #
-        # NICHE-SCOPED LOOP — real fix (2026-11-04) for a real, flagged-
-        # but-unfixed gap: run_mining_pass has accepted an optional niche
-        # parameter since 2026-11-02 specifically so the live orchestrator
-        # could stop pooling all niches (65 and growing — women's health,
-        # religion/philosophy, fitness, food...) into one unscoped pass,
-        # but this call sat unscoped (niche=None) for two sessions anyway.
-        # Loops over every real niche in watched_accounts
-        # (db.watchlist.list_distinct_niches) and runs one scoped pass per
-        # niche — same per-item isolation discipline as every other stage
-        # in this cycle (one niche's failure doesn't block the rest).
-        # Each niche's result is reported separately so a specific niche's
-        # mining failure (e.g. a sample-floor miss) is visible, not
+        # Phase A (mining) — niche-scoped (mandatory, not optional):
+        # mining claims are peer-relative ("this hook type outperforms
+        # ITS NICHE's baseline"), pooling across niches would corrupt
+        # the claim's meaning, not just add noise. Loops over every
+        # real niche in watched_accounts (db.watchlist.list_distinct_niches)
+        # and runs one scoped pass per niche — one niche's failure
+        # doesn't block the rest, reported separately so a specific
+        # niche's miss (e.g. a sample-floor gap) stays visible, not
         # averaged away into one opaque pooled number.
         niches = list_distinct_niches()
         mining_by_niche: dict = {}
@@ -344,13 +398,10 @@ def run_ingestion_cycle() -> dict:
         result["mining"] = {"error": f"{type(e).__name__}: {e}"}
 
     try:
-        # Phase B (clustering) — 6th stage, added 2026-10-30. Same
-        # tiktok_reels hardcode and NICHE-SCOPED LOOP as the mining stage
-        # above, same real-fix reasoning (run_cluster_pass has accepted
-        # niche since 2026-11-02; this call sat unscoped for two
-        # sessions). Runs independently of the mining stage (Phase A/
-        # declared-taxonomy) — a Voyage outage or embedding failure here
-        # must not block the already-proven mining pass, and vice versa.
+        # Phase B (clustering) — same niche-scoped shape as mining.
+        # Runs independently of mining (declared-taxonomy vs. emergent
+        # discovery) — a Voyage outage or embedding failure here must
+        # not block the already-proven mining pass, and vice versa.
         niches = list_distinct_niches()
         clustering_by_niche: dict = {}
         for niche in niches:
@@ -365,15 +416,12 @@ def run_ingestion_cycle() -> dict:
         result["clustering"] = {"error": f"{type(e).__name__}: {e}"}
 
     try:
-        # Visual clustering — 7th stage, added 2026-10-31 per user's
-        # explicit request ("we need to use direct video embedding too
-        # along with our transcript embedding"). Kept as a SEPARATE
-        # stage/pass from the transcript clustering above, not fused —
-        # the user explicitly wants to compare real cluster quality from
-        # each side independently before any fusion decision. Same
-        # NICHE-SCOPED LOOP real fix as mining/clustering above. A Voyage
-        # multimodal outage or frame-extraction failure here must not
-        # block transcript clustering or mining, and vice versa.
+        # Visual clustering — kept as a SEPARATE stage/pass from the
+        # transcript clustering above, not fused — real cluster quality
+        # from each side is compared independently before any fusion
+        # decision. Same niche-scoped shape. A Voyage multimodal outage
+        # or frame-extraction failure here must not block transcript
+        # clustering or mining, and vice versa.
         niches = list_distinct_niches()
         visual_clustering_by_niche: dict = {}
         for niche in niches:
@@ -390,15 +438,12 @@ def run_ingestion_cycle() -> dict:
         result["visual_clustering"] = {"error": f"{type(e).__name__}: {e}"}
 
     try:
-        # Anomaly detection — 8th stage, added 2026-11-08 per explicit
-        # user decision ("add in isolation forest ... all wired into one
-        # system"). Same NICHE-SCOPED LOOP real-fix shape as mining/
-        # clustering/visual_clustering above — outlier-ness is inherently
-        # peer-relative (learn.anomaly_detection's own docstring), so an
-        # unscoped pass here would be semantically meaningless, not just
-        # noisier. Independent of mining/clustering — a scikit-learn/DB
-        # hiccup here must not block either of those already-proven
-        # stages, and vice versa.
+        # Anomaly detection — outlier-ness is inherently peer-relative
+        # (learn.anomaly_detection's own docstring), so an unscoped pass
+        # here would be semantically meaningless, not just noisier.
+        # Independent of mining/clustering — a scikit-learn/DB hiccup
+        # here must not block either of those already-proven stages,
+        # and vice versa.
         niches = list_distinct_niches()
         anomaly_detection_by_niche: dict = {}
         for niche in niches:
@@ -413,12 +458,10 @@ def run_ingestion_cycle() -> dict:
         result["anomaly_detection"] = {"error": f"{type(e).__name__}: {e}"}
 
     try:
-        # Performance tiering — 9th stage, added 2026-11-08, same explicit
-        # user decision and NICHE-SCOPED LOOP shape as anomaly detection
-        # above. A distinct job from HDBSCAN clustering (fixed ordinal
-        # top/avg/low bands vs. open-ended structural groups) — kept as
-        # its own stage so a tiering failure never blocks anomaly
-        # detection, mining, or either clustering pass.
+        # Performance tiering — a distinct job from HDBSCAN clustering
+        # (fixed ordinal top/avg/low bands vs. open-ended structural
+        # clusters) — kept as its own stage so a tiering failure never
+        # blocks anomaly detection, mining, or either clustering pass.
         niches = list_distinct_niches()
         performance_tiers_by_niche: dict = {}
         for niche in niches:
@@ -432,4 +475,31 @@ def run_ingestion_cycle() -> dict:
     except Exception as e:
         result["performance_tiers"] = {"error": f"{type(e).__name__}: {e}"}
 
+    return result
+
+
+def run_training_cycle() -> dict:
+    """Run one pooled-predictor training+save pass
+    (learn.train_pooled_predictor.train_and_save_pooled_predictor).
+
+    New stage (2026-11-08 orchestration split) — the pooled model used
+    to only ever get retrained by someone manually running
+    scripts/train_and_save_all_predictors.py by hand; it was flagged
+    repeatedly as a real gap ("the pooled model will go stale as new
+    annotated data accumulates unless someone re-runs it by hand") but
+    never actually scheduled. Runs on its OWN schedule (lower frequency
+    than discovery is reasonable — a full ensemble retrain is more
+    expensive than one mining/clustering pass — but still unattended
+    and automatic instead of requiring a human to remember).
+
+    Returns {"training": {...}} where the inner dict is exactly
+    train_and_save_pooled_predictor's own return shape
+    ({"status": "ok"|"insufficient_data", ...}) on success, or
+    {"error": "..."} on a genuine whole-stage failure (DB down,
+    sklearn crash) — same isolation shape as every other stage."""
+    result: dict = {}
+    try:
+        result["training"] = train_and_save_pooled_predictor()
+    except Exception as e:
+        result["training"] = {"error": f"{type(e).__name__}: {e}"}
     return result

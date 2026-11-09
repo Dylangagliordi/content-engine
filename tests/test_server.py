@@ -11,9 +11,21 @@ no way to know whether the server-side work was still happening,
 deadlocked, or crashed — it just silently disconnected from an orphaned
 request. This test suite proves make_server() now uses a threading
 server so /health stays answerable DURING a long-running cycle.
+
+2026-11-08 orchestration split: run_ingestion_cycle() used to run
+EVERYTHING (annotation AND discovery) behind ONE lock, so a multi-day
+annotation backlog silently starved discovery (mining/clustering/
+anomaly/tiers) even though discovery is fast, local, CPU-only work with
+no reason to wait. This file now also proves the server exposes THREE
+independent routes (/run-annotation-cycle, /run-discovery-cycle,
+/run-training-cycle), each behind its OWN lock, so an in-flight
+annotation cycle can NEVER block a discovery (or training) request —
+that is the entire point of the split and must be proven live, not just
+type-checked.
 """
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import HTTPServer
 from unittest.mock import patch
@@ -38,12 +50,12 @@ def test_make_server_returns_a_threading_server_not_single_threaded():
         server.server_close()
 
 
-def test_health_check_responds_while_a_slow_cycle_is_in_flight():
+def test_health_check_responds_while_a_slow_annotation_cycle_is_in_flight():
     """Real end-to-end proof, not just a type check: start a real server
-    on a real local port, have a slow /run-ingestion-cycle request
+    on a real local port, have a slow /run-annotation-cycle request
     occupy it, and confirm a concurrent GET /health still gets answered
     promptly instead of queuing behind the slow request."""
-    with patch("qualume.server.run_ingestion_cycle") as mock_cycle:
+    with patch("qualume.server.run_annotation_cycle") as mock_cycle:
         def slow_cycle():
             time.sleep(1.5)
             return {"poll": {}, "download": {}}
@@ -54,11 +66,10 @@ def test_health_check_responds_while_a_slow_cycle_is_in_flight():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # Fire the slow POST in its own thread, don't wait for it here.
             def fire_slow_post():
                 try:
                     urllib.request.urlopen(
-                        f"http://{host}:{port}/run-ingestion-cycle",
+                        f"http://{host}:{port}/run-annotation-cycle",
                         data=b"", timeout=5,
                     )
                 except Exception:
@@ -83,25 +94,13 @@ def test_health_check_responds_while_a_slow_cycle_is_in_flight():
             server.server_close()
 
 
-def test_concurrent_cycle_request_is_rejected_not_run_in_parallel():
-    """Real second risk ThreadingHTTPServer introduces on its own (found
-    while fixing the /health-blocking bug): if n8n's 6-hour schedule
-    fires a NEW /run-ingestion-cycle while a previous multi-hour cycle
-    is still running, naive threading would run them concurrently —
-    doubling up ANNOTATION_CONCURRENCY/CLASSIFICATION_CONCURRENCY worker
-    pools and recreating the exact memory-exhaustion incident that
-    forced those constants down from 8 to 4 in the first place. A
-    second POST while one is already in flight must be rejected (409),
-    not silently run in parallel."""
-    import threading
-    import time
-    import urllib.error
-    import urllib.request
-    from unittest.mock import patch as mock_patch
-
-    from qualume.server import make_server
-
-    with mock_patch("qualume.server.run_ingestion_cycle") as mock_cycle:
+def test_annotation_cycle_concurrent_request_is_rejected_not_run_in_parallel():
+    """A second POST /run-annotation-cycle while one is already in
+    flight must be rejected (409), not silently run in parallel —
+    naive threading would double up ANNOTATION_CONCURRENCY worker pools
+    and recreate the memory-exhaustion incident that forced those
+    constants down from 8 to 4 in the first place."""
+    with patch("qualume.server.run_annotation_cycle") as mock_cycle:
         mock_cycle.side_effect = lambda: time.sleep(1.0) or {}
 
         server = make_server(("127.0.0.1", 0))
@@ -111,14 +110,14 @@ def test_concurrent_cycle_request_is_rejected_not_run_in_parallel():
         try:
             first = threading.Thread(
                 target=lambda: urllib.request.urlopen(
-                    f"http://{host}:{port}/run-ingestion-cycle", data=b"", timeout=5)
+                    f"http://{host}:{port}/run-annotation-cycle", data=b"", timeout=5)
             )
             first.start()
             time.sleep(0.3)  # let the first request actually start running
 
             with pytest.raises(urllib.error.HTTPError) as exc_info:
                 urllib.request.urlopen(
-                    f"http://{host}:{port}/run-ingestion-cycle", data=b"", timeout=3)
+                    f"http://{host}:{port}/run-annotation-cycle", data=b"", timeout=3)
             assert exc_info.value.code == 409
 
             first.join(timeout=5)
@@ -126,3 +125,159 @@ def test_concurrent_cycle_request_is_rejected_not_run_in_parallel():
         finally:
             server.shutdown()
             server.server_close()
+
+
+def test_discovery_cycle_concurrent_request_is_rejected_not_run_in_parallel():
+    """Same 409-not-parallel guarantee as annotation, but for
+    /run-discovery-cycle against its OWN lock."""
+    with patch("qualume.server.run_discovery_cycle") as mock_cycle:
+        mock_cycle.side_effect = lambda: time.sleep(1.0) or {}
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            first = threading.Thread(
+                target=lambda: urllib.request.urlopen(
+                    f"http://{host}:{port}/run-discovery-cycle", data=b"", timeout=5)
+            )
+            first.start()
+            time.sleep(0.3)
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"http://{host}:{port}/run-discovery-cycle", data=b"", timeout=3)
+            assert exc_info.value.code == 409
+
+            first.join(timeout=5)
+            assert mock_cycle.call_count == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_training_cycle_concurrent_request_is_rejected_not_run_in_parallel():
+    """Same 409-not-parallel guarantee as annotation, but for
+    /run-training-cycle against its OWN lock."""
+    with patch("qualume.server.run_training_cycle") as mock_cycle:
+        mock_cycle.side_effect = lambda: time.sleep(1.0) or {}
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            first = threading.Thread(
+                target=lambda: urllib.request.urlopen(
+                    f"http://{host}:{port}/run-training-cycle", data=b"", timeout=5)
+            )
+            first.start()
+            time.sleep(0.3)
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"http://{host}:{port}/run-training-cycle", data=b"", timeout=3)
+            assert exc_info.value.code == 409
+
+            first.join(timeout=5)
+            assert mock_cycle.call_count == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_in_flight_annotation_cycle_does_not_block_discovery_cycle():
+    """THE real point of the 2026-11-08 split, proven live: a slow
+    /run-annotation-cycle request in flight must NOT cause a concurrent
+    /run-discovery-cycle request to get a 409 or queue behind it.
+    Before the split both lived behind the SAME lock/function, so
+    discovery sat idle behind a multi-day annotation backlog — this is
+    the regression test for exactly that bug."""
+    with patch("qualume.server.run_annotation_cycle") as mock_annotation, \
+         patch("qualume.server.run_discovery_cycle") as mock_discovery:
+        mock_annotation.side_effect = lambda: time.sleep(1.5) or {}
+        mock_discovery.return_value = {"mining": {}, "clustering": {}}
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            annotation_thread = threading.Thread(
+                target=lambda: urllib.request.urlopen(
+                    f"http://{host}:{port}/run-annotation-cycle", data=b"", timeout=5)
+            )
+            annotation_thread.start()
+            time.sleep(0.3)  # let annotation actually start
+
+            # The real assertion: discovery must succeed fast (200), not
+            # 409, not hang behind the still-running annotation request.
+            start = time.monotonic()
+            with urllib.request.urlopen(
+                f"http://{host}:{port}/run-discovery-cycle", data=b"", timeout=3
+            ) as resp:
+                elapsed = time.monotonic() - start
+                assert resp.status == 200
+
+            assert elapsed < 1.0  # well under annotation's 1.5s sleep
+            annotation_thread.join(timeout=5)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_run_ingestion_cycle_deprecated_alias_route_still_works():
+    """A not-yet-updated n8n node that still calls
+    POST /run-ingestion-cycle must keep working — it's kept as a
+    deprecated alias for /run-annotation-cycle, sharing the SAME lock
+    (so an old-node call and a new-node annotation call can't double up
+    either)."""
+    with patch("qualume.server.run_annotation_cycle") as mock_cycle:
+        mock_cycle.return_value = {"poll": {}, "download": {}}
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(
+                f"http://{host}:{port}/run-ingestion-cycle", data=b"", timeout=5
+            ) as resp:
+                assert resp.status == 200
+            assert mock_cycle.call_count == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_unknown_path_returns_404():
+    server = make_server(("127.0.0.1", 0))
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://{host}:{port}/no-such-route", data=b"", timeout=3)
+        assert exc_info.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_get_on_a_cycle_route_is_rejected_with_405():
+    """Only POST may trigger real, expensive, side-effecting work — a
+    GET (browser preview, misconfigured monitoring probe) must never
+    accidentally run a cycle, for all three routes."""
+    server = make_server(("127.0.0.1", 0))
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in ("/run-annotation-cycle", "/run-discovery-cycle", "/run-training-cycle"):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=3)
+            assert exc_info.value.code == 405
+    finally:
+        server.shutdown()
+        server.server_close()
