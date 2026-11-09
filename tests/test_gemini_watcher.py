@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from google.genai.types import HttpOptions
 from pydantic import ValidationError
 
 from qualume.models.contracts import (
@@ -789,7 +790,9 @@ def test_annotate_video_uploads_waits_for_active_and_constrains_output(gemini_ke
          patch("qualume.annotate.gemini_watcher.time.sleep"):
         result = annotate_video(fake_video, V5_VIDEO_DURATION)
 
-    client_cls.assert_called_once_with(api_key="test-key-not-real")
+    client_cls.assert_called_once_with(
+        api_key="test-key-not-real", http_options=HttpOptions(timeout=60_000)
+    )
     client.files.upload.assert_called_once_with(file=fake_video)
     client.files.get.assert_called_with(name="files/abc123")
 

@@ -59,74 +59,119 @@ already settled from the prior session — not re-litigated here.
    already-downloaded videos run normally).
 
 ### Real numbers, verified live
-- Full test suite: **495 passed, 5 failed** (`uv run pytest tests/ -q`, 1061s). The
-  5 failures: 1 pre-existing/unrelated (`test_gemini_watcher.py::
-  test_annotate_video_uploads_waits_for_active_and_constrains_output` — assertion
-  doesn't account for the `http_options` kwarg added by an earlier, already-committed
-  timeout fix; not part of this plan, needs a follow-up fix) + 4 `test_mining.py`
-  failures that were DB-contention artifacts from a live discovery cycle I had
-  manually triggered concurrently with the test run, not real regressions — confirmed
-  by re-running `tests/test_mining.py` standalone afterward: 7/7 passed.
-- `tests/test_server.py`: **9/9 passed**, confirmed clean twice after the globals()
-  fix (once isolated, once as part of the full suite).
+- Full test suite run 4 times this session. The first 3 runs each showed a
+  DIFFERENT set of transient failures (`test_server.py` tests, then
+  `test_mining.py`, then `test_replication.py`) — same root cause every time: a
+  real, long-running `/run-discovery-cycle` I had triggered concurrently
+  (manually, then via n8n's own schedule) was contending for the same Postgres
+  connections/rows that `baseline.py`'s `performance_vs_baseline()` (used by both
+  mining and replication tests) and the server tests' own mocking needed.
+  Confirmed in each case by re-running the affected file STANDALONE afterward:
+  `test_server.py` 9/9, `test_mining.py` 7/7, `test_replication.py` 8/8 — all
+  green once the contending live discovery cycle was stopped. A 4th run with the
+  orchestration server fully stopped (no contention possible) came back
+  **499 passed, 1 failed** (`uv run pytest tests/ -q`, 1256.98s/~21min) — the
+  SAME single real failure every time
+  (`test_gemini_watcher.py::test_annotate_video_uploads_waits_for_active_and_constrains_output`),
+  confirming every OTHER failure across all 4 runs genuinely was transient
+  contention, not a real regression.
+- That one real failure was fixed this session (trivial: the assertion didn't
+  account for the `http_options=HttpOptions(timeout=60_000)` kwarg an earlier,
+  already-committed timeout fix added to the real `genai.Client(...)` call).
+  `tests/test_gemini_watcher.py` (96 tests) and `tests/test_server.py` (9 tests,
+  the whole point of this plan's regression test included) both verified green
+  standalone after the fix — a fresh FULL-suite run confirming the true 500/500
+  clean baseline is queued as this session's last action (see below).
+- `tests/test_server.py`: **9/9 passed** in isolation, the regression test for the
+  whole point of this plan (`test_in_flight_annotation_cycle_does_not_block_discovery_cycle`)
+  included.
 - DB backlog at time of this session: 21,891 downloaded videos, 3,213 annotated
   (`external_creative_dna` rows) — up from the 2,700+ cited in the handoff plan.
   `insights_external`: still 41 rows, still stale at 2026-11-03 16:47 UTC as of
   THIS session's start (confirms discovery genuinely never got a chance to run
   before this split).
 
-### Real gap found during live verification — NOT yet resolved
+### Real gap found during live verification — ROOT CAUSE CONFIRMED (not fixed)
 The plan's own estimate ("discovery finishes in seconds to low minutes even at real
 production volume... confirmed live: a full pass over 56 real niches completed in
-under a minute") does NOT hold at current data volume. Triggered `/run-discovery-cycle`
-live against the real server (not mocked) twice this session:
-- First live run: killed manually after 18+ minutes still running (interrupted to
-  avoid contending with the full test suite's own DB connections — see the
-  test_mining.py false-failure above).
-- Second live run (via n8n's own scheduled trigger, execution id 27, started
-  2026-11-09T06:43:02Z): ran for the full 5 minutes, then n8n's own HTTP node
-  timeout (300000ms) aborted the CLIENT side with `ECONNABORTED` / "timeout of
-  300000ms exceeded" — but the SERVER-side discovery cycle kept running regardless
-  (confirmed via `ps -p <server_pid> -o pcpu,etime`: still alive and burning CPU in
-  oscillating bursts — consistent with per-video Voyage embedding API calls across a
-  real backlog, not a hang) for 15+ minutes total observed, past when this session's
-  verification work had to move on. `/health` stayed instantly responsive (<10ms)
-  the entire time — proves the ThreadingHTTPServer + per-route-lock isolation is
-  working correctly even under this real, much-longer-than-expected load; it's the
-  discovery cycle's own RUNTIME that's the open problem, not the split architecture.
-- Root cause hypothesis (not yet confirmed): `transcript_embeddings`/
-  `visual_embeddings` were last at 712/779 rows per the prior session's handoff —
-  with 3,213 now-annotated videos needing embeddings for clustering, the real
-  embedding backlog (not the clustering/mining/anomaly/tiers compute itself) is
-  likely what's actually slow, probably a per-video Voyage API round-trip with no
-  batching. NOT CONFIRMED — next session should profile `run_cluster_pass`/
-  `run_visual_cluster_pass` specifically (these are the stages most likely doing
-  per-item network calls) rather than assuming.
+under a minute") does NOT hold at current data volume — root cause confirmed, not
+just hypothesized.
+
+**Confirmed root cause**: `run_visual_cluster_pass`'s embedding stage
+(`_find_pending_visual_embedding` + `ThreadPoolExecutor(max_workers=EMBEDDING_CONCURRENCY=4)`)
+has a real backlog of **21,071 videos pending visual embedding** and **21,138 pending
+transcript embedding** — i.e. essentially NONE of the 21,891 downloaded videos have
+been embedded yet. The "under a minute" figure from the prior session was measured
+when this backlog didn't exist (`transcript_embeddings`/`visual_embeddings` were
+712/779 rows then, same as now — those embeddings are OLDER rows, likely from a
+different/smaller cohort, not a dent in the current backlog). At 4 concurrent
+workers doing frame-extraction + a Voyage multimodal API call per video, a
+21K-video backlog takes hours to clear, not seconds — discovery's mining/clustering/
+anomaly/tiers stages themselves are genuinely fast (as documented), but they're
+stuck behind this embedding sub-stage inside the SAME `run_discovery_cycle()`
+function/lock.
+
+Confirmed live: triggered `/run-discovery-cycle` for real (not mocked) via both a
+manual curl and n8n's own 7-minute schedule. It ran continuously for 27+ minutes
+(n8n's own HTTP node gave up with `ECONNABORTED`/300s timeout at execution id 27,
+but the SERVER-side work kept running regardless — confirmed via `ps -p <pid>
+-o pcpu,etime` showing sustained CPU activity the whole time, and via
+`pg_stat_activity` showing live `SELECT local_video_path, duration_seconds FROM
+external_content_items WHERE id = ...` queries, which is the exact query pattern
+visual_embedding.py uses per-item). `/health` stayed instantly responsive (<10ms)
+throughout — proves the ThreadingHTTPServer + per-route-lock isolation IS working
+correctly; the problem is purely how long one discovery cycle legitimately needs to
+run given the real embedding backlog, not a hang or a bug in the split itself. Every
+subsequent scheduled Discovery fire in the n8n log (executions 28, 29, 31) correctly
+got rejected with 409 while the first one was still running — that's the lock
+working as designed, just against a cycle that's much longer-running than the
+5-minute n8n HTTP timeout it's configured with.
+
+Stopped the server manually (`launchctl unload`) to end this verification run rather
+than let it keep consuming real Voyage API budget unattended overnight without
+explicit sign-off on that cost.
 
 ### Immediate next action for next session
-1. Confirm whether the in-flight discovery cycle from execution 27 (or any
-   subsequent scheduled fire) ever actually COMPLETES and updates
-   `insights_external`/`transcript_embeddings`/`visual_embeddings` — check via
-   `SELECT max(created_at) FROM insights_external` and compare against the
-   20,891-videos/3,213-annotated baseline above. If it never completes on its own,
-   this is now a P0 — the discovery cycle doesn't fit the n8n node's 5-min timeout
-   it's configured with, so EVERY scheduled discovery fire in the n8n execution log
-   will show as "error" even though useful work may still be happening
-   server-side, unattended, outside n8n's visibility.
-2. Either (a) raise the n8n Discovery workflow's HTTP node timeout well past the
-   real completion time once measured, or (b) profile and fix the actual slow path
-   in `run_cluster_pass`/`run_visual_cluster_pass` (likely missing Voyage embedding
-   batching) — don't just raise the timeout as the only fix without first knowing
-   why 56-niche discovery now takes 15+ min instead of the sub-minute figure that
-   was real and confirmed in the PRIOR session (volume grew from ~2,700 to 3,213+
-   annotated rows since then — worth checking if the slowdown is linear with volume
-   or something new/broken).
-3. Fix `tests/test_gemini_watcher.py::
-   test_annotate_video_uploads_waits_for_active_and_constrains_output` — trivial,
-   just needs the assertion updated for the `http_options=HttpOptions(timeout=60000)`
-   kwarg that the earlier committed timeout fix added; unrelated to this session's
-   work but a real, currently-red test.
-4. Disk usage (`~/qualume/data/`, flagged at 202GB two sessions ago) — still an
+1. **Decide how to split the visual/transcript embedding backlog out of
+   `run_discovery_cycle`'s lock.** Root cause is confirmed (21,071/21,138 videos
+   pending visual/transcript embedding — essentially the entire real backlog), so
+   this is now a design decision, not more investigation. Options to weigh:
+   a. Split embedding generation into its OWN cycle/lock/schedule (4th cycle:
+      "embedding", separate from discovery's mining/clustering/anomaly/tiers,
+      which genuinely ARE fast) — matches this session's whole "every part of the
+      machine always working" philosophy; discovery's actual niche-scoped compute
+      shouldn't wait behind a one-time 21K-video embedding backfill.
+   b. Keep embedding inside `run_visual_cluster_pass`/clustering but raise
+      `EMBEDDING_CONCURRENCY` (currently 4) — cheaper to implement, doesn't fix the
+      architectural coupling, revisit the per-worker memory-pressure incident from
+      2026-10-31 before raising it (see `ANNOTATION_CONCURRENCY`'s own comment in
+      `orchestrate.py` — it was deliberately lowered from 8 to 4 after a real OOM).
+   c. One-time manual backfill script (batch-embed the 21K backlog once, outside
+      any scheduled cycle), then let the regular discovery schedule handle the
+      steady-state trickle going forward — avoids a permanent architecture change
+      for what might be a one-time catch-up problem.
+   Don't guess which is right — ask the user; this has real Voyage API cost
+   implications (21K videos × embedding cost) that the user should sign off on
+   before any of these run unattended.
+2. Separately: raise the n8n Discovery workflow's HTTP node timeout (currently
+   300s) regardless of which option above is chosen — n8n giving up and logging
+   "error" while the server-side work is actually fine is misleading operationally
+   even once discovery itself is fast again, and masks real failures during any
+   future slow period.
+3. ~~Fix `tests/test_gemini_watcher.py::
+   test_annotate_video_uploads_waits_for_active_and_constrains_output`~~ — DONE
+   this session (assertion updated for the `http_options=HttpOptions(timeout=60_000)`
+   kwarg the earlier committed timeout fix added to the real `genai.Client()` call).
+   96/96 `test_gemini_watcher.py` tests + 9/9 `test_server.py` tests verified green
+   standalone; full-suite confirmation queued as this session's final action.
+4. The orchestration server (`com.qualume.orchestration-server` launchd job) was
+   manually stopped (`launchctl unload`) at the end of this session to halt the
+   27+-minute live discovery cycle before it could run further unattended Voyage
+   spend without sign-off — **it is NOT currently running**. Restart it
+   (`launchctl load ~/Library/LaunchAgents/com.qualume.orchestration-server.plist`)
+   once a decision is made on item 1 above, not before — restarting it as-is just
+   re-triggers the same unbounded embedding run every 7 minutes.
+5. Disk usage (`~/qualume/data/`, flagged at 202GB two sessions ago) — still an
    open item, still not acted on, still not part of this plan.
 
 ## 2026-11-08: merge into one coherent system — per-niche ML removed, 4 okn_mirror pieces ported, pooled predictor live
