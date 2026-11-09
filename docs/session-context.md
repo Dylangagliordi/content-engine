@@ -167,7 +167,11 @@ explicit sign-off on that cost.
 4. The orchestration server (`com.qualume.orchestration-server` launchd job) was
    manually stopped (`launchctl unload`) at the end of this session to halt the
    27+-minute live discovery cycle before it could run further unattended Voyage
-   spend without sign-off — **it is NOT currently running**. Restart it
+   spend without sign-off — **it is NOT currently running**. All 3 n8n workflows
+   (Annotation, Discovery, Training) were also DEACTIVATED at session end to match
+   (otherwise they'd fire on schedule and just log connection-refused errors against
+   the stopped server) — **re-activate them in n8n's UI/API once the server is back
+   up**, they're not deleted, just paused. Restart the server
    (`launchctl load ~/Library/LaunchAgents/com.qualume.orchestration-server.plist`)
    once a decision is made on item 1 above, not before — restarting it as-is just
    re-triggers the same unbounded embedding run every 7 minutes.
