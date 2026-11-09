@@ -463,7 +463,23 @@ def _gemini_client() -> genai.Client:
         )
     # Passed explicitly so a stray GOOGLE_API_KEY (which the SDK would prefer)
     # can't silently take over.
-    return genai.Client(api_key=api_key)
+    #
+    # http_options timeout=60_000ms (added 2026-11-08, real production
+    # incident): the google-genai SDK has NO default request timeout —
+    # confirmed live when 4 concurrent annotate_and_store calls each hung
+    # indefinitely inside client.files.upload()/generate_content() with a
+    # stalled network response, silently stopping the whole annotation
+    # stage for ~3 hours (annotation count flat, DB connections stuck
+    # "idle in transaction" mid-call) with no error ever raised. This is
+    # the SAME bug class as the yt-dlp socket_timeout fix in
+    # ingest/tiktok_reader.py (also 2026-11-08) — a hung network call with
+    # no client-side timeout wedges ANNOTATION_CONCURRENCY workers one by
+    # one until none are left making progress. 60s is generous for a
+    # single video upload/generate_content call (the file-processing
+    # POLL already has its own separate 300s deadline via
+    # FILE_POLL_TIMEOUT_SECONDS below — this timeout is for the raw HTTP
+    # request/response, not the async Gemini-side processing wait).
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
 
 
 def _wait_until_active(client: genai.Client, uploaded):

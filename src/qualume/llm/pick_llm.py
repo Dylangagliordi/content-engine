@@ -58,10 +58,24 @@ def pick_llm(level: str = "medium", provider: str | None = None, **kwargs):
     too. Default routing: 'low' -> Gemini (free, separate per-model quota
     from video-watching, fast), 'medium'/'high' -> Claude (generation
     quality, lower volume, not currently blocked).
+
+    timeout defaults to 60s for BOTH providers (added 2026-11-08, same
+    real production incident as gemini_watcher._gemini_client's
+    http_options fix): neither ChatGoogleGenerativeAI nor ChatAnthropic
+    sets a client-side request timeout by default (confirmed against
+    their own docs — both default to None/unbounded), so a stalled
+    network response on ANY 'low'-tier call (copy_classifier,
+    content_type_classifier, run_cluster_pass/run_visual_cluster_pass's
+    cluster labeling) can hang a worker thread forever with no error
+    ever raised, same bug class that silently stopped annotation for
+    ~3 hours. Caller can still override via pick_llm(..., timeout=N) —
+    this only sets a default when the caller doesn't pass one.
     """
     level = level.lower()
     if level not in _MODELS:
         raise ValueError(f"Unknown model level: {level!r}. Must be one of {list(_MODELS)}.")
+
+    kwargs.setdefault("timeout", 60)
 
     resolved_provider = provider or ("gemini" if level == "low" else "anthropic")
 
