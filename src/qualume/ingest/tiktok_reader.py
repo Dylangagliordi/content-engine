@@ -183,7 +183,19 @@ def _existing_video_file(dest_dir: str, platform_video_id: str) -> str | None:
 def download_video(url: str, platform_video_id: str, dest_dir: str = DEFAULT_RAW_VIDEO_DIR) -> str:
     """Download one video's raw file to {dest_dir}/{platform_video_id}.<ext>
     and return the local path. Idempotent: if a finished file for this ID is
-    already on disk, return it without touching the network."""
+    already on disk, return it without touching the network.
+
+    socket_timeout=30 (added 2026-11-08, real production incident): with no
+    timeout set, yt-dlp's underlying socket can hang indefinitely on a slow/
+    stalled connection (observed live: "HTTP Error 499: first byte timeout"
+    followed by the whole download() call blocking forever, never raising,
+    never returning) — which wedged the orchestration server's _cycle_lock
+    (server.py) permanently, since run_ingestion_cycle's try/except around
+    this call never got a chance to run: the call simply never returned.
+    Every subsequent scheduled n8n trigger then failed with 409 for days
+    before anyone noticed. 30s is generous for a single video fetch (TikTok
+    CDN, typically <10MB) while still guaranteeing this function always
+    eventually raises/returns instead of hanging the whole pipeline."""
     existing = _existing_video_file(dest_dir, platform_video_id)
     if existing:
         return existing
@@ -195,6 +207,7 @@ def download_video(url: str, platform_video_id: str, dest_dir: str = DEFAULT_RAW
         "skip_download": False,
         "noplaylist": True,
         "outtmpl": os.path.join(dest_dir, f"{platform_video_id}.%(ext)s"),
+        "socket_timeout": 30,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
