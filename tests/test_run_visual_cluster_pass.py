@@ -18,7 +18,7 @@ import time
 
 import pytest
 
-from qualume.learn.run_visual_cluster_pass import run_visual_cluster_pass
+from qualume.learn.run_visual_cluster_pass import embed_pending_visual, run_visual_cluster_pass
 
 
 def _cluster_result(n_clusters=1, p_value=0.01, size=8, item_ids=None):
@@ -34,45 +34,62 @@ def _cluster_result(n_clusters=1, p_value=0.01, size=8, item_ids=None):
     }
 
 
-def test_run_visual_cluster_pass_embeds_pending_videos_before_clustering():
-    with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding", return_value=["item-x", "item-y"]), \
+def test_run_visual_cluster_pass_does_not_embed_anything_itself():
+    """TDD test for the 2026-11-09 split (visual embedding pulled out of
+    the live discovery loop into an opt-in backfill script, per
+    .hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md
+    Task 1): run_visual_cluster_pass() must do ONLY clustering now — it
+    must not call embed_and_store, ThreadPoolExecutor, or even look up
+    pending embeddings. Embedding moves to the new embed_pending_visual()."""
+    with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding") as mock_find_pending, \
          patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed, \
-         patch("qualume.learn.run_visual_cluster_pass.cluster_visual", return_value=_cluster_result(n_clusters=0)), \
+         patch("qualume.learn.run_visual_cluster_pass.cluster_visual", return_value=_cluster_result(n_clusters=0)) as mock_cluster, \
          patch("qualume.learn.run_visual_cluster_pass.retire_stale_external_insights", return_value=0):
 
         run_visual_cluster_pass(applies_to_workflow_type="tiktok_reels")
 
+    mock_find_pending.assert_not_called()
+    mock_embed.assert_not_called()
+    mock_cluster.assert_called_once()
+
+
+def test_embed_pending_visual_embeds_pending_videos():
+    """Moved from run_visual_cluster_pass (2026-11-09 split, Task 1/4):
+    embedding now lives in its own embed_pending_visual() function,
+    called only from the opt-in backfill script, not from the
+    always-on clustering pass."""
+    with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding", return_value=["item-x", "item-y"]), \
+         patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed:
+
+        embed_pending_visual()
+
     assert mock_embed.call_count == 2
 
 
-def test_run_visual_cluster_pass_isolates_one_embedding_failure_from_the_rest():
+def test_embed_pending_visual_isolates_one_embedding_failure_from_the_rest():
     with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding",
                return_value=["item-bad", "item-good"]), \
-         patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed, \
-         patch("qualume.learn.run_visual_cluster_pass.cluster_visual", return_value=_cluster_result(n_clusters=0)), \
-         patch("qualume.learn.run_visual_cluster_pass.retire_stale_external_insights", return_value=0):
+         patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed:
 
         def side_effect(item_id):
             if item_id == "item-bad":
                 raise RuntimeError("simulated Voyage failure")
         mock_embed.side_effect = side_effect
 
-        result = run_visual_cluster_pass(applies_to_workflow_type="tiktok_reels")
+        result = embed_pending_visual()
 
-    assert result["embedding"]["succeeded"] == 1
-    assert result["embedding"]["failed"] == 1
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
 
 
-def test_run_visual_cluster_pass_reports_no_video_items_separately_from_real_failures():
+def test_embed_pending_visual_reports_no_video_items_separately_from_real_failures():
     """A video with no local_video_path/shot_breakdown yet (ValueError
     from embed_and_store's own precondition) is NOT a real failure —
     same honesty discipline as the transcript pipeline's skipped_no_
     transcript counter, just for the visual precondition instead."""
     with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding",
                return_value=["item-no-video", "item-real-failure"]), \
-         patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed, \
-         patch("qualume.learn.run_visual_cluster_pass.cluster_visual", return_value=_cluster_result(n_clusters=0)), \
-         patch("qualume.learn.run_visual_cluster_pass.retire_stale_external_insights", return_value=0):
+         patch("qualume.learn.run_visual_cluster_pass.embed_and_store") as mock_embed:
 
         def side_effect(item_id):
             if item_id == "item-no-video":
@@ -80,14 +97,14 @@ def test_run_visual_cluster_pass_reports_no_video_items_separately_from_real_fai
             raise RuntimeError("simulated Voyage failure")
         mock_embed.side_effect = side_effect
 
-        result = run_visual_cluster_pass(applies_to_workflow_type="tiktok_reels")
+        result = embed_pending_visual()
 
-    assert result["embedding"]["succeeded"] == 0
-    assert result["embedding"]["failed"] == 1
-    assert result["embedding"]["skipped_no_video"] == 1
+    assert result["succeeded"] == 0
+    assert result["failed"] == 1
+    assert result["skipped_no_video"] == 1
 
 
-def test_run_visual_cluster_pass_embeds_pending_videos_concurrently():
+def test_embed_pending_visual_embeds_pending_videos_concurrently():
     """Real cost/throughput finding this session (2026-10-31): a single
     visual embed (frame extraction + Voyage multimodal_embed call) takes
     ~22s end to end, serial — 502 already-annotated videos alone would
@@ -103,11 +120,10 @@ def test_run_visual_cluster_pass_embeds_pending_videos_concurrently():
 
     with patch("qualume.learn.run_visual_cluster_pass._find_pending_visual_embedding",
                return_value=[f"item-{i}" for i in range(5)]), \
-         patch("qualume.learn.run_visual_cluster_pass.embed_and_store", side_effect=slow_embed), \
-         patch("qualume.learn.run_visual_cluster_pass.cluster_visual", side_effect=ValueError("below floor")):
+         patch("qualume.learn.run_visual_cluster_pass.embed_and_store", side_effect=slow_embed):
 
         start = time.monotonic()
-        run_visual_cluster_pass(applies_to_workflow_type="tiktok_reels")
+        embed_pending_visual()
         elapsed = time.monotonic() - start
 
     assert elapsed < 0.6  # well under the ~1.0s+ sequential would take

@@ -157,23 +157,19 @@ def _label_cluster(item_ids: list[str]) -> str:
     return response.text.strip()
 
 
-def run_visual_cluster_pass(applies_to_workflow_type: str, niche: str | None = None) -> dict:
-    """Run one full visual clustering pass: embed pending videos'
-    frames, cluster, label and propose significant findings, retire
-    every previous visual-cluster-sourced proposal first (HDBSCAN
-    cluster IDs have no stable identity across runs — identical real
-    bug-fix discipline as run_cluster_pass: retire BEFORE propose, never
-    after, or a pass retires its own fresh findings).
+def embed_pending_visual() -> dict:
+    """Embed every external_content_item that's downloaded + annotated
+    but has no visual_embeddings row yet. Split out of
+    run_visual_cluster_pass (2026-11-09, see
+    .hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md)
+    because this is the Voyage multimodal-embed step that caused the
+    multi-hour discovery-cycle backlog drain — it's now its own
+    standalone, opt-in call (driven by scripts/backfill_visual_embeddings.py),
+    NOT part of the always-on discovery schedule. The clustering half
+    (run_visual_cluster_pass) stays live/cheap and unaffected.
 
-    niche (added 2026-11-02, mirrors run_cluster_pass's own real fix):
-    when given, scopes cluster_visual itself to only this niche's
-    embeddings AND tags every proposed/retired insight with it, so a
-    niche-scoped pass's retirement only ever touches its own niche's
-    rows. Still None by default — unscoped, original cross-niche
-    behavior.
-
-    Returns: {embedding: {succeeded, failed, skipped_no_video},
-    clustering: {...}}."""
+    Returns: {succeeded, failed, skipped_no_video} — same shape as the
+    old embedding sub-dict so callers/tests didn't need reshaping."""
     pending = _find_pending_visual_embedding()
     embed_succeeded, embed_failed, embed_skipped_no_video = 0, 0, 0
 
@@ -194,10 +190,32 @@ def run_visual_cluster_pass(applies_to_workflow_type: str, niche: str | None = N
             except Exception:
                 embed_failed += 1
 
-    result = {"embedding": {
+    return {
         "succeeded": embed_succeeded, "failed": embed_failed,
         "skipped_no_video": embed_skipped_no_video,
-    }}
+    }
+
+
+def run_visual_cluster_pass(applies_to_workflow_type: str, niche: str | None = None) -> dict:
+    """Run one visual CLUSTERING pass only — embedding is no longer
+    done here (see embed_pending_visual, split out 2026-11-09 per
+    .hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md
+    Task 1: visual embedding becomes an opt-in manual backfill, this
+    function now just clusters whatever's ALREADY been embedded,
+    cleanly no-oping if nothing has visual_embeddings yet, same as it
+    already did for the no-transcript case).
+
+    niche (added 2026-11-02, mirrors run_cluster_pass's own real fix):
+    when given, scopes cluster_visual itself to only this niche's
+    embeddings AND tags every proposed/retired insight with it, so a
+    niche-scoped pass's retirement only ever touches its own niche's
+    rows. Still None by default — unscoped, original cross-niche
+    behavior.
+
+    Returns: {clustering: {...}} — no longer includes an "embedding"
+    key; callers that need embedding stats call embed_pending_visual()
+    separately now."""
+    result: dict = {}
 
     try:
         cluster_result = cluster_visual(niche=niche)
