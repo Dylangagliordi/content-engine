@@ -1,20 +1,96 @@
-# Qualume — Session Handoff (2026-11-04, lifecycle gaps closed: niche-scoping, model persistence, run_batch scoring)
+# Qualume — Session Handoff (2026-11-11, visual embedding split from discovery — shipped, n8n reactivation blocked)
 
 ## Start here next session
 Read this file first, not chat history. Most recent section is at the TOP.
 
-**IMMEDIATE NEXT ACTION**: Execute
-`.hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md` — a tightly
-scoped plan (single item, target <100K tokens) to split visual embedding out of
-the live discovery loop into an opt-in backfill script, per the user's explicit
-2026-11-09 decision (keep transcript embedding live/free, make visual embedding
-manual-only). The 3-option "decide how to handle the backlog" framing from the
-2026-11-09 entry below is RESOLVED — don't re-litigate it, the plan has the
-settled decision. Also read `qualume-pipeline-orchestration` skill's "MANDATORY:
-Session-Cost Discipline" section first — prior sessions on this exact codebase
-have blown past 150-200K tokens on unnecessary live verification loops.
+**IMMEDIATE NEXT ACTION**: Re-activate the 3 n8n workflows (Annotation,
+Discovery, Training). The orchestration server IS back up and healthy
+(`curl http://localhost:8420/health` -> `{"status": "ok"}`), but the n8n
+REST API call to list/activate workflows was BLOCKED by this session's
+own tool-approval gate (user denied the `curl ... X-N8N-API-KEY ...`
+command, with an explicit instruction not to retry/rephrase it — not a
+technical failure, a live approval decision). So: n8n workflows are
+still deactivated, and the `insights_external` freshness check from
+the 2026-11-09 plan's Task 6 could NOT be completed this session —
+Discovery's schedule never fired because it was never reactivated.
+Confirm with the user whether/how they want the n8n activation done
+(may need to be done manually in the n8n UI, or re-approved explicitly)
+before re-attempting.
+
+## 2026-11-11: split visual embedding out of discovery — code/tests shipped, n8n reactivation blocked
+
+Executed `.hermes/plans/2026-11-09_split-visual-embedding-from-discovery.md`
+Tasks 1-7. The plan's decision (keep transcript embedding live/free, make
+visual embedding opt-in/manual) was already settled — not re-litigated.
+
+### What shipped (Tasks 1-5, code + tests)
+1. **`src/qualume/learn/run_visual_cluster_pass.py`**: split into two
+   functions. New `embed_pending_visual()` holds the Voyage multimodal
+   embedding loop (the step causing the multi-hour discovery-cycle
+   backlog drain) — called ONLY from the new backfill script, never
+   automatically. `run_visual_cluster_pass()` now does clustering ONLY
+   (no embedding call, no `_find_pending_visual_embedding` lookup) —
+   it clusters whatever's already embedded, same clean no-op behavior
+   as the existing no-transcript case when nothing has visual_embeddings
+   yet.
+2. **New `scripts/backfill_visual_embeddings.py`**: opt-in, manually-run
+   CLI entry point (`uv run python scripts/backfill_visual_embeddings.py`)
+   calling `embed_pending_visual()`. NOT wired into `orchestrate.py` or
+   `server.py` — visual embedding now costs $0 unless a human runs this
+   by hand, same "thin CLI wrapper" pattern as
+   `scripts/train_and_save_all_predictors.py`.
+3. **Task 3 decision**: kept the `run_visual_cluster_pass` call IN
+   `run_discovery_cycle` unchanged — per the plan's own documented
+   "likely answer," this is now a fast/cheap clustering-only call
+   (zero-to-few already-embedded videos), so pulling it out entirely
+   would be more change than the user's decision called for. No
+   `orchestrate.py` edit was needed; confirmed via
+   `tests/test_orchestrate_discovery.py` passing unmodified.
+4. **Tests (TDD, failing-test-first)**: added
+   `test_run_visual_cluster_pass_does_not_embed_anything_itself` FIRST,
+   confirmed it failed for the right reason (embedding mock was still
+   being called) before implementing the split. Retargeted the 4
+   embedding-specific tests at the new `embed_pending_visual()`.
+   `tests/test_run_visual_cluster_pass.py`: **12/12 passed**.
+   `tests/test_orchestrate_discovery.py`: **12/12 passed**, unchanged.
+5. **Full suite** (`uv run pytest tests/ -q`, run ONCE, 1315.81s/~22min):
+   **500 passed, 1 failed**
+   (`test_mining.py::test_mine_categorical_feature_counts_each_video_once_even_with_multiple_annotation_versions`).
+   Confirmed via a standalone re-run of just that one test (not a second
+   full-suite run) that it fails identically in isolation — a real,
+   pre-existing bug in `mine_categorical_feature`'s annotation-version
+   dedup logic (assert expected 5, got 10 — looks like a fixture/dedup
+   gap unrelated to this session's change), NOT a regression from the
+   embedding split. Flagged here as a known gap, not fixed this session
+   (out of this plan's scope).
+6. Committed as `3bef87a` ("Split visual embedding out of
+   run_visual_cluster_pass into opt-in backfill").
+
+### Task 6 (restart + reactivate) — PARTIAL
+- `launchctl load ~/Library/LaunchAgents/com.qualume.orchestration-server.plist`
+  ran clean; `curl http://localhost:8420/health` -> `{"status": "ok"}`
+  confirms the server restarted successfully with the new code.
+- n8n workflow reactivation (Annotation/Discovery/Training) could NOT be
+  completed — the `curl ... X-N8N-API-KEY ...` call to n8n's REST API was
+  explicitly BLOCKED by this session's tool-approval gate (user denial,
+  with an instruction not to retry/rephrase), not a technical/credential
+  failure. `/tmp/n8n_key.txt`'s key itself was never exercised/verified
+  this session as a result.
+- Because n8n is still deactivated, the plan's own verification step
+  (wait for Discovery's 7-min schedule to fire once, then check
+  `SELECT max(created_at) FROM insights_external`) could not be run to
+  completion. The PRE-restart baseline was re-confirmed this session:
+  `max(created_at) = 2026-11-03 16:47:58+00` (same stale value as the
+  plan's own cited baseline) — this is the "before" number; there is no
+  "after" number yet since Discovery hasn't run.
+- **Next session must**: get n8n workflows reactivated (manual UI steps
+  or explicit re-approval of the API call), THEN re-run the ONE
+  `SELECT max(created_at) FROM insights_external` check — if it comes
+  back newer than 2026-11-03, discovery is confirmed working fast again
+  and this plan item is fully closed.
 
 ## 2026-11-09: orchestration split (annotation/discovery/training) — shipped, one real gap found
+
 
 Executed `.hermes/plans/2026-11-08_orchestration-split-annotation-discovery-training.md`
 to completion. That plan's own design decision (3 independent cycles, not 2/4/5) was
