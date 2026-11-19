@@ -7,6 +7,7 @@ from qualume.ingest.tiktok_reader import (
     ingest_videos_for_account,
     download_video,
     download_pending_videos,
+    download_pending_slideshow_images,
 )
 from qualume.db.watchlist import add_watched_account
 from qualume.db.connection import get_connection
@@ -16,6 +17,14 @@ def _cleanup_account(handle: str):
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            cur.execute(
+                """DELETE FROM external_content_images
+                   WHERE external_content_item_id IN (
+                       SELECT eci.id FROM external_content_items eci
+                       JOIN watched_accounts wa ON wa.id = eci.watched_account_id
+                       WHERE wa.handle = %s)""",
+                (handle,),
+            )
             cur.execute(
                 """DELETE FROM external_performance_snapshots
                    WHERE external_content_item_id IN (
@@ -70,6 +79,23 @@ def test_parse_video_entry_handles_missing_fields_gracefully():
     assert parsed["platform_video_id"] == "456"
     assert parsed["views"] is None
     assert parsed["likes"] is None
+
+
+def test_parse_video_entry_tags_media_kind_video_by_default():
+    entry = _fake_entry()
+    entry["vcodec"] = "h265"
+    parsed = parse_video_entry(entry)
+    assert parsed["media_kind"] == "video"
+
+
+def test_parse_video_entry_tags_media_kind_slideshow_when_vcodec_none():
+    """Real-world shape (confirmed live 2026-11-18 against @careysface):
+    a TikTok slideshow's info dict has vcodec == 'none' — yt-dlp only
+    resolves the backing audio track for these, never a real video."""
+    entry = _fake_entry()
+    entry["vcodec"] = "none"
+    parsed = parse_video_entry(entry)
+    assert parsed["media_kind"] == "slideshow"
 
 
 @patch("qualume.ingest.tiktok_reader.fetch_account_videos")
@@ -206,6 +232,41 @@ def test_ingest_videos_logs_a_performance_snapshot_per_new_video(mock_fetch):
         finally:
             conn.close()
         assert row == (5000,)
+    finally:
+        _cleanup_account(handle)
+
+
+@patch("qualume.ingest.tiktok_reader.fetch_account_videos")
+def test_ingest_videos_for_account_stores_media_kind_slideshow(mock_fetch):
+    """Real gap this closes: slideshow entries (vcodec == 'none') must be
+    tagged media_kind='slideshow' at insert time, not silently stored as
+    a regular video — downstream (image download, embeddings) branches
+    on this column."""
+    handle = f"test_slideshow_{uuid.uuid4().hex[:8]}"
+    _cleanup_account(handle)
+    try:
+        account_id = add_watched_account("tiktok", handle)
+        slideshow_entry = _fake_entry("777")
+        slideshow_entry["vcodec"] = "none"
+        video_entry = _fake_entry("778")
+        video_entry["vcodec"] = "h265"
+        mock_fetch.return_value = [slideshow_entry, video_entry]
+
+        ingest_videos_for_account(account_id, handle)
+
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT platform_video_id, media_kind FROM external_content_items
+                       WHERE watched_account_id = %s""",
+                    (account_id,),
+                )
+                kinds = dict(cur.fetchall())
+        finally:
+            conn.close()
+        assert kinds["777"] == "slideshow"
+        assert kinds["778"] == "video"
     finally:
         _cleanup_account(handle)
 
@@ -359,5 +420,124 @@ def test_download_pending_videos_respects_limit(mock_fetch, tmp_path):
         assert result == {"downloaded": 2, "failed": 0, "already_had_path": 0}
         assert len(captured) == 2
         assert sum(p is not None for p in _local_video_paths(account_id).values()) == 2
+    finally:
+        _cleanup_account(handle)
+
+
+# --- Slideshow image downloading ---------------------------------------------
+# tiktok_slideshow.download_slideshow_images is always mocked here — real
+# network/CDN calls belong to tiktok_slideshow's own test suite and the
+# live verification already run manually against @careysface.
+
+
+def _image_rows(account_id: str) -> list[tuple]:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT eci.platform_video_id, ecimg.position, ecimg.local_image_path
+                   FROM external_content_images ecimg
+                   JOIN external_content_items eci ON eci.id = ecimg.external_content_item_id
+                   WHERE eci.watched_account_id = %s
+                   ORDER BY eci.platform_video_id, ecimg.position""",
+                (account_id,),
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@patch("qualume.ingest.tiktok_reader.download_slideshow_images")
+@patch("qualume.ingest.tiktok_reader.fetch_account_videos")
+def test_download_pending_slideshow_images_downloads_only_slideshows(
+    mock_fetch, mock_download_images, tmp_path
+):
+    handle = f"test_slide_img_{uuid.uuid4().hex[:8]}"
+    _cleanup_account(handle)
+    try:
+        account_id = add_watched_account("tiktok", handle)
+        slideshow_entry = _fake_entry("601")
+        slideshow_entry["vcodec"] = "none"
+        video_entry = _fake_entry("602")
+        video_entry["vcodec"] = "h265"
+        mock_fetch.return_value = [slideshow_entry, video_entry]
+        ingest_videos_for_account(account_id, handle)
+
+        dest = str(tmp_path)
+        mock_download_images.return_value = [
+            os.path.join(dest, "601_0.jpeg"),
+            os.path.join(dest, "601_1.jpeg"),
+        ]
+
+        result = download_pending_slideshow_images(dest_dir=dest, watched_account_id=account_id)
+
+        assert result == {"downloaded": 1, "failed": 0}
+        assert mock_download_images.call_count == 1  # only the slideshow, not the real video
+        rows = _image_rows(account_id)
+        assert rows == [
+            ("601", 0, os.path.join(dest, "601_0.jpeg")),
+            ("601", 1, os.path.join(dest, "601_1.jpeg")),
+        ]
+    finally:
+        _cleanup_account(handle)
+
+
+@patch("qualume.ingest.tiktok_reader.download_slideshow_images")
+@patch("qualume.ingest.tiktok_reader.fetch_account_videos")
+def test_download_pending_slideshow_images_skips_already_downloaded(
+    mock_fetch, mock_download_images, tmp_path
+):
+    handle = f"test_slide_img_skip_{uuid.uuid4().hex[:8]}"
+    _cleanup_account(handle)
+    try:
+        account_id = add_watched_account("tiktok", handle)
+        entry = _fake_entry("701")
+        entry["vcodec"] = "none"
+        mock_fetch.return_value = [entry]
+        ingest_videos_for_account(account_id, handle)
+
+        dest = str(tmp_path)
+        mock_download_images.return_value = [os.path.join(dest, "701_0.jpeg")]
+        download_pending_slideshow_images(dest_dir=dest, watched_account_id=account_id)
+        mock_download_images.reset_mock()
+
+        # Second run: 701 already has image rows, must not be re-fetched.
+        result = download_pending_slideshow_images(dest_dir=dest, watched_account_id=account_id)
+        assert result == {"downloaded": 0, "failed": 0}
+        mock_download_images.assert_not_called()
+    finally:
+        _cleanup_account(handle)
+
+
+@patch("qualume.ingest.tiktok_reader.download_slideshow_images")
+@patch("qualume.ingest.tiktok_reader.fetch_account_videos")
+def test_download_pending_slideshow_images_survives_one_failure(
+    mock_fetch, mock_download_images, tmp_path
+):
+    handle = f"test_slide_img_fail_{uuid.uuid4().hex[:8]}"
+    _cleanup_account(handle)
+    try:
+        account_id = add_watched_account("tiktok", handle)
+        e1 = _fake_entry("801")
+        e1["vcodec"] = "none"
+        e2 = _fake_entry("802")
+        e2["vcodec"] = "none"
+        mock_fetch.return_value = [e1, e2]
+        ingest_videos_for_account(account_id, handle)
+
+        dest = str(tmp_path)
+
+        def side_effect(url, platform_video_id, dest_dir):
+            if platform_video_id == "801":
+                raise ValueError("simulated: no images found")
+            return [os.path.join(dest, "802_0.jpeg")]
+
+        mock_download_images.side_effect = side_effect
+
+        result = download_pending_slideshow_images(dest_dir=dest, watched_account_id=account_id)
+
+        assert result == {"downloaded": 1, "failed": 1}
+        rows = _image_rows(account_id)
+        assert rows == [("802", 0, os.path.join(dest, "802_0.jpeg"))]
     finally:
         _cleanup_account(handle)

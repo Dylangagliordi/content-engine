@@ -6,6 +6,8 @@ data/*.db
 data/assets/
 data/eval_logs/
 data/raw_videos/
+data/raw_images/
+data/ig_session/
 logs/
 data/ingestion_progress.log
 data/okn_mirror_results.json

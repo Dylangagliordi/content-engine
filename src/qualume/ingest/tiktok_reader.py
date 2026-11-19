@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import yt_dlp
 
 from qualume.db.connection import get_connection
+from qualume.ingest.tiktok_slideshow import download_slideshow_images, is_slideshow_entry
 
 # Raised 2026-10-30 from 30, per user's explicit request to reach 5000
 # total ingested videos "as fast as possible" across many more accounts.
@@ -26,6 +27,7 @@ from qualume.db.connection import get_connection
 # request volume per cycle despite the higher per-account ceiling.
 DEFAULT_MAX_VIDEOS_PER_ACCOUNT = 100
 DEFAULT_RAW_VIDEO_DIR = "data/raw_videos"
+DEFAULT_RAW_IMAGE_DIR = "data/raw_images"
 
 # yt-dlp's in-progress / bookkeeping suffixes — a file with one of these is
 # not a finished video and must not satisfy the idempotency check.
@@ -81,6 +83,7 @@ def parse_video_entry(entry: dict) -> dict:
         "comments": entry.get("comment_count"),
         "shares": entry.get("repost_count"),
         "raw_metadata": entry,
+        "media_kind": "slideshow" if is_slideshow_entry(entry) else "video",
     }
 
 
@@ -134,8 +137,9 @@ def ingest_videos_for_account(watched_account_id: str, handle: str,
                 cur.execute(
                     """INSERT INTO external_content_items
                        (watched_account_id, platform, platform_video_id, url, caption,
-                        duration_seconds, audio_track, audio_artist, posted_at, raw_metadata)
-                       VALUES (%s, 'tiktok', %s, %s, %s, %s, %s, %s, %s, %s)
+                        duration_seconds, audio_track, audio_artist, posted_at, raw_metadata,
+                        media_kind)
+                       VALUES (%s, 'tiktok', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                        RETURNING id""",
                     (
                         watched_account_id,
@@ -147,6 +151,7 @@ def ingest_videos_for_account(watched_account_id: str, handle: str,
                         parsed["audio_artist"],
                         parsed["posted_at"],
                         json.dumps(parsed["raw_metadata"], default=str),
+                        parsed["media_kind"],
                     ),
                 )
                 external_content_item_id = cur.fetchone()[0]
@@ -231,6 +236,13 @@ def download_pending_videos(limit: int | None = None, dest_dir: str = DEFAULT_RA
     already_had_path counts rows whose file was already on disk (e.g. a prior
     run downloaded it but died before the DB update) — recorded, not
     re-downloaded. watched_account_id optionally scopes the run to one account.
+
+    Deliberately NOT filtered by media_kind: a slideshow row still gets its
+    (audio-only) local_video_path populated here exactly as before this
+    module's slideshow support was added — unchanged legacy behavior, kept
+    so nothing that already depends on local_video_path being set breaks.
+    download_pending_slideshow_images (below) is the separate, additive path
+    for a slideshow's actual images.
     """
     counts = {"downloaded": 0, "failed": 0, "already_had_path": 0}
 
@@ -265,6 +277,69 @@ def download_pending_videos(limit: int | None = None, dest_dir: str = DEFAULT_RA
                     counts["failed"] += 1
                     continue
                 counts["already_had_path" if already_on_disk else "downloaded"] += 1
+    finally:
+        conn.close()
+
+    return counts
+
+
+def download_pending_slideshow_images(
+    limit: int | None = None,
+    dest_dir: str = DEFAULT_RAW_IMAGE_DIR,
+    watched_account_id: str | None = None,
+) -> dict:
+    """Download every image for slideshow (media_kind='slideshow') items
+    that have no external_content_images rows yet, via
+    tiktok_slideshow.download_slideshow_images, and record one
+    external_content_images row per image in order.
+
+    Per-item failures (e.g. tiktok_slideshow raising ValueError when no
+    image URLs are found) are logged and counted, never fatal — the item
+    simply has zero image rows and is retried on the next run, same
+    discipline as download_pending_videos.
+    """
+    counts = {"downloaded": 0, "failed": 0}
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            query = """
+                SELECT eci.id, eci.url, eci.platform_video_id
+                FROM external_content_items eci
+                LEFT JOIN external_content_images ecimg
+                    ON ecimg.external_content_item_id = eci.id
+                WHERE eci.media_kind = 'slideshow' AND ecimg.id IS NULL
+            """
+            params: list = []
+            if watched_account_id is not None:
+                query += " AND eci.watched_account_id = %s"
+                params.append(watched_account_id)
+            query += " ORDER BY eci.discovered_at, eci.id"
+            if limit is not None:
+                query += " LIMIT %s"
+                params.append(limit)
+            cur.execute(query, params)
+            pending = cur.fetchall()
+
+            for item_id, url, platform_video_id in pending:
+                try:
+                    paths = download_slideshow_images(url, platform_video_id, dest_dir=dest_dir)
+                    for position, path in enumerate(paths):
+                        cur.execute(
+                            """INSERT INTO external_content_images
+                               (external_content_item_id, position, local_image_path)
+                               VALUES (%s, %s, %s)""",
+                            (item_id, position, path),
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    logger.exception(
+                        "Failed to download slideshow images for %s (%s)", platform_video_id, url
+                    )
+                    counts["failed"] += 1
+                    continue
+                counts["downloaded"] += 1
     finally:
         conn.close()
 

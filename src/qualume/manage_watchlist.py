@@ -20,7 +20,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     add_p = sub.add_parser("add", help="Add an account to watch")
-    add_p.add_argument("platform", choices=["tiktok"])
+    add_p.add_argument("platform", choices=["tiktok", "instagram"])
     add_p.add_argument("handle", help="Account handle, no @ prefix")
     add_p.add_argument("--notes", default=None)
     add_p.add_argument("--type", dest="watchlist_type", choices=WATCHLIST_TYPES, default="general",
