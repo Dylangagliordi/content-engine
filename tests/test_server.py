@@ -23,6 +23,7 @@ annotation cycle can NEVER block a discovery (or training) request —
 that is the entire point of the split and must be proven live, not just
 type-checked.
 """
+import json
 import threading
 import time
 import urllib.error
@@ -278,6 +279,150 @@ def test_get_on_a_cycle_route_is_rejected_with_405():
             with pytest.raises(urllib.error.HTTPError) as exc_info:
                 urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=3)
             assert exc_info.value.code == 405
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- /run-batch route (2026-11-11 plan, Part 3) ---
+#
+# The content-generation pipeline (Write -> eval gate -> Design -> score
+# -> persist) is 100% manual today — reachable only via direct terminal
+# access to run_batch.py, unlike the other three cycles which are all
+# one HTTP POST away. This exposes it as a 4th route WITHOUT taking
+# brief authorship away from a human (brief_text/goal are still
+# required real input, never auto-derived).
+
+def test_post_run_batch_with_valid_body_calls_run_batch_with_right_kwargs():
+    with patch("qualume.server.run_batch") as mock_run_batch:
+        mock_run_batch.return_value = ["id-1", "id-2"]
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({
+                "brief_text": "a reusable water bottle for hikers",
+                "goal": "drive engagement and sales",
+                "count": 3,
+                "niche": "fitness/workout content",
+            }).encode()
+            req = urllib.request.Request(
+                f"http://{host}:{port}/run-batch", data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read())
+                assert payload == ["id-1", "id-2"]
+
+            mock_run_batch.assert_called_once_with(
+                brief_text="a reusable water bottle for hikers",
+                goal="drive engagement and sales",
+                count=3,
+                niche="fitness/workout content",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_post_run_batch_missing_brief_text_returns_400_and_never_calls_run_batch():
+    with patch("qualume.server.run_batch") as mock_run_batch:
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({"goal": "drive engagement and sales"}).encode()
+            req = urllib.request.Request(
+                f"http://{host}:{port}/run-batch", data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=5)
+            assert exc_info.value.code == 400
+            mock_run_batch.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_post_run_batch_missing_goal_returns_400_and_never_calls_run_batch():
+    with patch("qualume.server.run_batch") as mock_run_batch:
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({"brief_text": "a reusable water bottle for hikers"}).encode()
+            req = urllib.request.Request(
+                f"http://{host}:{port}/run-batch", data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=5)
+            assert exc_info.value.code == 400
+            mock_run_batch.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_run_batch_concurrent_request_is_rejected_not_run_in_parallel():
+    """Same 409-not-parallel guarantee as the other three routes, but
+    for /run-batch against its OWN new lock (_batch_lock) — run_batch
+    has no concurrency guard of its own (only ever invoked as a single
+    foreground CLI call before this), so two concurrent requests could
+    otherwise race on the same output_dir/Postgres writes."""
+    with patch("qualume.server.run_batch") as mock_run_batch:
+        mock_run_batch.side_effect = lambda **kwargs: time.sleep(1.0) or ["id-1"]
+
+        server = make_server(("127.0.0.1", 0))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({"brief_text": "x", "goal": "y"}).encode()
+
+            def fire():
+                req = urllib.request.Request(
+                    f"http://{host}:{port}/run-batch", data=body, method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(req, timeout=5)
+
+            first = threading.Thread(target=fire)
+            first.start()
+            time.sleep(0.3)  # let the first request actually start running
+
+            req = urllib.request.Request(
+                f"http://{host}:{port}/run-batch", data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=3)
+            assert exc_info.value.code == 409
+
+            first.join(timeout=5)
+            assert mock_run_batch.call_count == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_get_run_batch_is_rejected_with_405():
+    """Same discipline as the other three routes — only POST may
+    trigger real, expensive, side-effecting work."""
+    server = make_server(("127.0.0.1", 0))
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://{host}:{port}/run-batch", timeout=3)
+        assert exc_info.value.code == 405
     finally:
         server.shutdown()
         server.server_close()

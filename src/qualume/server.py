@@ -62,6 +62,7 @@ from qualume.orchestrate import (  # noqa: F401 - imported for test patch target
     run_discovery_cycle,
     run_training_cycle,
 )
+from qualume.run_batch import run_batch  # noqa: F401 - imported for test patch targets
 
 DEFAULT_HOST = "127.0.0.1"  # localhost-only by default - see module docstring
 DEFAULT_PORT = 8420
@@ -75,6 +76,11 @@ DEFAULT_PORT = 8420
 _annotation_cycle_lock = threading.Lock()
 _discovery_cycle_lock = threading.Lock()
 _training_cycle_lock = threading.Lock()
+_batch_lock = threading.Lock()  # run_batch has no concurrency guard of its
+# own (only ever invoked as a single foreground CLI call before this route
+# existed) — same non-blocking-acquire-then-409 pattern as the other three,
+# so two concurrent /run-batch requests can't race on the same
+# output_dir/Postgres writes.
 
 # path -> (module-level attribute NAME, its lock) for every real POST
 # route — deliberately a NAME looked up via globals() at call time, not
@@ -111,7 +117,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send_json(200, {"status": "ok"})
-        elif self.path in _ROUTES:
+        elif self.path in _ROUTES or self.path == "/run-batch":
             # Only POST may trigger the real, expensive, side-effecting
             # cycle (real Gemini/Claude API calls, real DB writes) — a
             # GET (e.g. from a browser preview, or a misconfigured
@@ -120,7 +126,56 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": f"no such path: {self.path}"})
 
+    def _handle_run_batch(self):
+        """/run-batch reads a JSON POST body for the brief (unlike the
+        other three routes, which take no input) — see module docstring
+        on the 2026-11-11 Part 3 addition. brief_text/goal are required
+        REAL human-provided input (400, not auto-derived, on either
+        being missing); count/niche are optional, matching run_batch's
+        own defaults."""
+        if not _batch_lock.acquire(blocking=False):
+            self._send_json(409, {"error": "a batch of this type is already running — try again later"})
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length) if content_length else b"{}"
+            try:
+                body = json.loads(raw_body or b"{}")
+            except json.JSONDecodeError:
+                self._send_json(400, {"error": "request body must be valid JSON"})
+                return
+
+            brief_text = body.get("brief_text")
+            goal = body.get("goal")
+            if not brief_text or not goal:
+                # A malformed request is a client error (400), not a
+                # server bug (500) — same "surface real errors
+                # honestly" discipline this module already follows for
+                # genuine exceptions, applied to validation too.
+                self._send_json(400, {"error": "brief_text and goal are both required"})
+                return
+
+            kwargs = {"brief_text": brief_text, "goal": goal}
+            if "count" in body:
+                kwargs["count"] = body["count"]
+            if "niche" in body:
+                kwargs["niche"] = body["niche"]
+
+            # Resolved by NAME at call time (globals()), not a captured
+            # function reference — same real bug/fix as _ROUTES' own
+            # comment above (mock.patch not taking effect otherwise).
+            fn = globals()["run_batch"]
+            result = fn(**kwargs)
+            self._send_json(200, result)
+        except Exception as e:
+            self._send_json(500, {"error": f"{type(e).__name__}: {e}"})
+        finally:
+            _batch_lock.release()
+
     def do_POST(self):
+        if self.path == "/run-batch":
+            self._handle_run_batch()
+            return
         route = _ROUTES.get(self.path)
         if route is None:
             self._send_json(404, {"error": f"no such path: {self.path}"})
@@ -171,5 +226,6 @@ if __name__ == "__main__":
     print("  POST /run-annotation-cycle   - poll -> download -> annotate -> classify -> content-type")
     print("  POST /run-discovery-cycle    - mining -> clustering -> visual-clustering -> anomaly -> tiers")
     print("  POST /run-training-cycle     - pooled-model retrain")
+    print("  POST /run-batch              - Write -> eval gate -> Design -> score -> persist (requires JSON body: brief_text, goal; optional count, niche)")
     print("  POST /run-ingestion-cycle    - DEPRECATED alias for /run-annotation-cycle")
     server.serve_forever()

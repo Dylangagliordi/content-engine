@@ -1,21 +1,241 @@
-# Qualume — Session Handoff (2026-11-11, visual embedding split from discovery — shipped, n8n reactivation blocked)
+# Qualume — Session Handoff (2026-11-14, pooled cross-niche mining — plan shipped)
 
 ## Start here next session
 Read this file first, not chat history. Most recent section is at the TOP.
 
-**IMMEDIATE NEXT ACTION**: Re-activate the 3 n8n workflows (Annotation,
-Discovery, Training). The orchestration server IS back up and healthy
-(`curl http://localhost:8420/health` -> `{"status": "ok"}`), but the n8n
-REST API call to list/activate workflows was BLOCKED by this session's
-own tool-approval gate (user denied the `curl ... X-N8N-API-KEY ...`
-command, with an explicit instruction not to retry/rephrase it — not a
-technical failure, a live approval decision). So: n8n workflows are
-still deactivated, and the `insights_external` freshness check from
-the 2026-11-09 plan's Task 6 could NOT be completed this session —
-Discovery's schedule never fired because it was never reactivated.
-Confirm with the user whether/how they want the n8n activation done
-(may need to be done manually in the n8n UI, or re-approved explicitly)
-before re-attempting.
+**IMMEDIATE NEXT ACTION (carried over from 2026-11-11, still unresolved as of
+2026-11-14)**: Re-activate the 3 n8n workflows (Annotation, Discovery, Training).
+Still unconfirmed whether/how the user wants this done — do not re-attempt without
+asking first.
+
+## 2026-11-14: Pooled cross-niche attribute mining (plan shipped, real result below)
+
+Executed `.hermes/plans/2026-11-14_pooled-cross-niche-mining.md` in full (all 4 "Done
+when" items), TDD tests first, then a real one-off run against production data.
+
+**New module**: `src/qualume/learn/pooled_mining.py` (parallel to `mining.py`, NOT a
+restructure of the live per-niche path — per the plan's own implementation note).
+Pooled versions of `mine_categorical_feature`/`mine_array_value`/
+`mine_nested_field_value` that test across ALL niches at once instead of
+`WHERE niche = %s`, safe because `ratio_to_median` is already account-relativized
+before niche enters the picture (see `qualume-pipeline-orchestration` skill's "Niche
+Scoping Rule + Pooled Mining Exception"). `run_pooled_mining_pass()`: BH-corrects the
+whole batch together, computes a niche breakdown for every survivor (reporting cut,
+not a second significance gate), then tests pairs ONLY among survivors (own separate
+BH batch). 11/11 new tests pass (`tests/test_pooled_mining.py`); narrow re-run of
+`test_mining.py`/`test_array_mining.py`/`test_copy_mining.py`/`test_run_mining_pass.py`/
+`test_multiple_comparison.py` confirmed no regressions to the existing per-niche path.
+
+**Real perf bug found and fixed during this session** (not in the plan, discovered
+running against real data): naive per-item `performance_vs_baseline()` calls (2 DB
+round trips each) at pooled scale (~6,500 items across ~65 accounts) means ~13,000
+sequential round trips — the first real run hung past a 180s timeout. Fixed with
+`_fetch_all_ratios_bulk()` — one SQL query (CTE: latest snapshot per item -> account
+medians via GROUP BY -> join back) computing every item's ratio_to_median in one round
+trip, consumed by `_RatioCache`. SECOND bottleneck found after that fix: array/nested
+mining was re-fetching the full ~6,500-row table once PER DISTINCT VALUE (87 values for
+`music_mood_v2` alone) — fixed by fetching each column's rows ONCE in
+`run_pooled_mining_pass` and passing them into `mine_array_value_pooled`/
+`mine_nested_field_value_pooled` via an optional `rows=` param. After both fixes, the
+real full pass (413 tests: 8 categorical + 2 array + 4 nested columns' real distinct
+values) completed in ~200s.
+
+**REAL RESULT (honest, one BH-survivor out of 413 tests — report as-is, no threshold
+tuning)**:
+```
+cta_type='link_in_bio' UNDERPERFORMS: 0.83x vs 1.01x account baseline
+p=2.6e-06, n_with=378, n_without=6030
+```
+Niche breakdown (47 niches carry this attribute at all, n ranges 1-82): NOT a
+niche-specific artifact — present broadly, strongest/most-sampled in
+"biblical study/education content" (n=82, 0.89x), "general philosophy content" (n=43,
+0.90x), "atheism/secular humanism commentary" (n=34, 0.65x), "Stoicism explainer
+content" (n=21, 0.64x); a few tiny-n niches show wild ratios (Quran recitation
+content n=4 at 23.66x, Nephilim/giants n=6 at 4.19x) — noise from small samples, not
+evidence against the main finding. Zero significant pairs (none of the step-5 pair
+tests cleared BH correction) — real result, not a bug (`pairs_tested: 0` in the real
+run since there was only 1 survivor, so no pair combinations existed to test at all;
+this will differ on a future run if more attributes survive).
+
+**Interpretation (not yet acted on)**: videos with a "link in bio" CTA underperform
+their account's own median by ~17%, pooled across the whole annotated set, broadly
+(not concentrated in one niche) — the first real cross-niche finding too statistically
+weak per-niche (most niches have single-digit-to-dozens of `link_in_bio` videos) to
+have surfaced via the existing per-niche-scoped `run_mining_pass`. This is a genuinely
+NEW finding from this plan, not a confirmation of something already known.
+
+**Explicitly NOT done this session** (per the plan's own scope): NOT wired into
+`run_discovery_cycle()`/n8n — this was a one-off script run
+(`scripts/run_pooled_mining_once.py`), not a live schedule. Does NOT write to
+`insights_external`. No production/live-cycle changes made.
+
+## 2026-11-13: supervised UMAP clustering + predictor validation + /run-batch route (Parts 1-3)
+
+
+Executed `.hermes/plans/2026-11-11_clustering-and-predictor-validation.md` Parts 1-3
+in full, in order, each with TDD tests written first and one full-suite run per part.
+
+### Part 1: Supervised UMAP before HDBSCAN (performance-weighted clustering)
+- `src/qualume/learn/transcript_clustering.py::cluster_transcripts()` and
+  `visual_clustering.py::cluster_visual()` now fold each video's already-computed
+  performance ratio into the embedding BEFORE HDBSCAN runs:
+  `umap.UMAP(n_components=5).fit_transform(vectors, y=ratios)` → `HDBSCAN(...).fit_predict(reduced)`.
+  Downstream (Mann-Whitney U, return shape) unchanged — drop-in replacement of the
+  clustering INPUT only. `n_components=5` is still untuned (flagged open, per the plan).
+- Added `umap-learn` dependency (`uv add umap-learn` — pulled in llvmlite/numba/pynndescent,
+  no numpy/sklearn version conflicts).
+- Verified (not guessed): UMAP's own n_neighbors default works fine at exactly
+  MIN_SAMPLE_SIZE=40 real rows — no higher floor needed, 40 stays unchanged. Locked in
+  with `test_umap_does_not_require_a_floor_higher_than_min_sample_size`.
+- 21 tests total across both clustering test files (12 new), all passing.
+- Real-data sanity check: ran `cluster_visual(niche="women's health supplements")` directly
+  (168 real embeddings) — 9 real clusters found, 2 with p<0.05 (cluster 1: p=0.032,
+  under-performing 0.68x vs 0.98x outside; cluster 8: p=0.018, over-performing 2.81x vs
+  0.85x outside). Historical insight counts unchanged by this change alone (4
+  visual_clustering, 25 transcript_clustering ever recorded) — the real test of whether
+  supervised UMAP produces MORE/stronger findings than before needs a live discovery-cycle
+  run over time, not a single one-off comparison; flagged for a future session to track.
+
+### Part 2: Predictor validation + annotation backlog sizing
+
+**Task 2.1 — held-out validation (REAL FINDING, read this):**
+`train_ensemble()` (`src/qualume/learn/ensemble_models.py`) now does a real leak-safe
+80/20 train_test_split BEFORE any embedder/encoder/model is fit, computes held-out
+R²/MAE for RF/GB/MLP/ensemble on the untouched 20%, then separately retrains the
+SAVED production model on the FULL dataset (held-out split measures honesty; full-data
+fit produces the deployed model — these are two separate fits, not one reused). Leak
+check performed: `fetch_training_rows_pooled` does no fitting at all (pure DB fetch),
+so no leak existed upstream; the new train-only pipeline fits embedders+encoder+RF+GB+MLP
+exclusively on the 80% train split, test rows only ever `.transform()`-ed through it.
+
+**Ran real training** (`train_and_save_pooled_predictor()`, 3663 rows, 58 niches,
+144s, local CPU): held-out numbers now in `data/models/pooled_predictor.meta.json`:
+```
+held_out_r2:  {"rf": -0.048, "gb": -0.051, "mlp": 0.002, "ensemble": -0.010}
+held_out_mae: {"rf": 6.57, "gb": 6.37, "mlp": 5.66, "ensemble": 6.10}
+n_test_rows: 733
+```
+**Honest read: the pooled predictor has essentially ZERO real predictive power on
+held-out data.** R² near zero or negative means it predicts no better than the training
+mean (negative R² means WORSE than just guessing the mean every time). This was true
+before Nov 13 too — training "succeeded" and `top_features` looked sensible
+(emb_hook_1 23.5%, Niche 18.6%), but nobody had ever checked whether those importances
+corresponded to real held-out accuracy until this plan. Per the plan's own instruction,
+reporting this honestly, not re-running until a better number appears: this is a real
+finding that the current feature set/model doesn't predict `ratio_to_median` out-of-
+sample, not an implementation bug in the validation code (same train/test split
+structure correctly recovers R²>0.3 on a clean synthetic injected signal in
+`test_train_ensemble_held_out_metrics_reflect_a_real_strong_injected_signal`). Likely
+causes worth investigating in a FUTURE session (not actioned here): `ratio_to_median`
+may be too noisy a target pooled across 58 very-different niches even with niche as a
+feature, hook-text embedding dominance (23.5%+emb_hook_5/6/2 ≈ 40% combined) may be
+overfitting to specific training-set phrasing rather than a generalizable signal, or
+the real per-niche row counts (most niches well under 100) may simply be too small for
+a pooled RF/GB/MLP to find real cross-niche structure.
+
+**Task 2.2 — annotation backlog (real numbers, 2026-11-13):**
+- Total downloaded: 21,893. Total annotated: ~3,800 (`external_creative_dna` row count;
+  3,792 of those join cleanly to a niche-tagged account). Coverage: ~17%, unchanged
+  order-of-magnitude from the plan's Nov 11 cached figure.
+- Annotation throughput is REAL BUT HIGHLY BURSTY, not continuous: 46 distinct
+  active hours total across the Oct 16 → Nov 11 window (26 calendar days), average
+  82.4 annotations/active-hour, median 27/active-hour, max 711/hour (one big burst
+  Nov 9). **Most recent annotation timestamp is 2026-11-11 06:47 UTC — annotation has
+  been completely STALLED for ~2 days as of this session (now Nov 13 07:00 UTC)**,
+  consistent with the prior 2026-11-11 session-context entry noting the 3 n8n
+  workflows (Annotation/Discovery/Training) were deactivated and reactivation got
+  blocked on a tool-approval decision that was never resolved. A days-to-clear
+  estimate from the measured per-active-hour rate would be misleading here — the real
+  blocker right now isn't annotation throughput, it's that annotation (and discovery,
+  and training) aren't running AT ALL. **Confirm n8n workflow reactivation status
+  with the user before trusting any throughput-based ETA.**
+- Per-niche gap vs the 40-video clustering floor (66 real niches total, including
+  10 annotated items with no niche tag at all):
+  - **30 niches already clear the 40-floor** — real clustering/mining candidates today.
+  - **12 niches sit close (20-39 annotated)**: Calvinism vs Arminianism theological
+    debate, biblical Greek language study content, beauty/skincare content, atheism/
+    secular humanism commentary, Book of Enoch/Watchers content, Orthodox
+    Christianity, messianic Judaism content, Catholic content/teaching, Baptist
+    denominational content, gnostic texts/Nag Hammadi commentary, Methodist
+    denominational content, DTC brand/TikTok Shop seller (non-health) — realistic
+    near-term annotation volume could cross several of these.
+  - **24 niches sit far below (<20 annotated)** — effectively dead weight for
+    clustering/mining at current volume without a lot more annotation; not worth
+    prioritizing watchlist/polling effort on these until the floor-crossing ones above
+    are handled.
+
+### Part 3: `/run-batch` as a server route
+- `src/qualume/server.py`: added `_batch_lock` (own, new — `run_batch` previously had
+  zero concurrency guard) and a `/run-batch` route with its OWN handler
+  (`_handle_run_batch`), not generalized into `_ROUTES`'s no-args shape (per the plan's
+  own "prefer (a)" guidance — smaller diff, doesn't touch the other three routes'
+  shared code path). Imports `run_batch` from `qualume.run_batch` by NAME at module
+  level (`globals()["run_batch"]` resolved at call time), same mock-patch-proof pattern
+  as the other three cycle functions.
+- POST body: `{"brief_text": str, "goal": str, "count"?: int, "niche"?: str}` —
+  `brief_text`/`goal` required (400 if either missing, never auto-derived — brief
+  authorship stays human-decided, per the plan's explicit out-of-scope). GET → 405.
+  Concurrent POST while one is in flight → 409 (own lock, doesn't block/get blocked by
+  the other three cycles).
+- **NOT added to any n8n schedule** — exposed as a manually-triggerable route only;
+  whether/how often to actually fire it is a separate decision for the user to make,
+  not bundled into this plan.
+- 14/14 tests pass in `tests/test_server.py` (5 new).
+
+### Test runs this session
+- Baseline (dependency-only, after `uv add umap-learn`, before any code change):
+  `uv run pytest tests/ -q` → **500 passed, 1 failed** (the pre-existing
+  `test_mining.py::test_mine_categorical_feature_counts_each_video_once_even_with_multiple_annotation_versions`
+  failure, tracked separately, confirmed unrelated to this plan — ran in 1251.72s/~21min).
+- Narrow test runs per part: `test_transcript_clustering.py`+`test_visual_clustering.py`
+  (21/21), `test_ensemble_models.py` (9/9), `test_model_persistence.py` (16/16),
+  `test_train_pooled_predictor.py` (5/5), `test_server.py` (14/14) — all passing.
+- **Final full-suite run: 520 passed, 0 failed** (`uv run pytest tests/ -q`, ran
+  1612.51s/~27min). Took two attempts to get a clean confirmation — worth recording
+  the full story since it surfaced a real operational lesson, not just a number:
+  1. First attempt hung indefinitely (55+ min, no progress) — diagnosed live as
+     OrbStack's Postgres (port 5433) becoming completely unresponsive to NEW
+     connections, independent of qualume's own code (confirmed via a direct `psql`
+     connection attempt also hanging with no error). Killed the stuck pytest
+     process (SIGKILL) rather than let it hang further.
+  2. Restarted OrbStack (`quit` + relaunch via `open -a OrbStack`), confirmed
+     Postgres responsive again (`psql ... SELECT 1` succeeded, a 25-test DB-touching
+     smoke run passed in 9.4s), then re-ran the full suite. This run completed but
+     showed 2 NEW failures beyond the known pre-existing one
+     (`test_mine_categorical_feature_skips_groups_below_min_size` and
+     `test_replication_agrees_when_effect_direction_matches_across_accounts`) — real
+     DB inspection (not assumption) found 6 stray `test_mining_*`/`test_repl_*`
+     watched_accounts rows with `zz_test*` hook_type data still in the DB. **Root
+     cause: SIGKILL on the first hung run skipped every test fixture's `finally`/
+     post-`yield` cleanup code**, leaving fixture-created fake accounts/videos
+     behind to pollute later runs' aggregate queries (mining/replication count
+     ACROSS all rows with a given hook_type, so stray rows from a killed-mid-test
+     fixture inflated counts in unrelated later test runs).
+  3. Deleted the 6 stray accounts via direct SQL (same cleanup pattern each test's
+     own `_cleanup_account` helper already uses), confirmed both "new" failures
+     pass cleanly in isolation after cleanup, then re-ran the FULL suite once more
+     clean: **520 passed, 0 failed** — including the previously-pre-existing
+     `test_mining.py` failure, which did NOT reproduce this time (likely itself
+     order/state-dependent rather than a deterministic bug; worth a future session
+     treating it as "probably flaky" rather than "confirmed broken" if it resurfaces).
+  **Lesson for future sessions**: if you SIGKILL a stuck pytest run against this
+  project's real (non-sqlite, non-transactional-per-test) DB, run a stray-row check
+  before trusting any subsequent test run's pass/fail counts — fixture cleanup is
+  `finally`/post-`yield` code that SIGKILL skips entirely, and several mining/
+  replication tests aggregate ACROSS rows rather than scoping per-test-run.
+
+### Explicitly NOT done this session (flagged, not actioned)
+- Re-investigating the `test_mining.py` failure that appeared flaky this session
+  (present in the baseline run, absent in the final clean run) — not confirmed
+  deterministically broken anymore; worth a future session double-checking rather
+  than assuming it's fixed OR assuming it's still broken.
+- Investigating WHY the pooled predictor's held-out R² is ~0 — a real, honest finding
+  this session surfaced, not a problem this plan's own scope covers fixing.
+- Resuming n8n workflow reactivation (blocked since 2026-11-11, see that entry below) —
+  confirm with the user before touching it; annotation/discovery/training all still
+  appear stalled as of this session.
+- `n_components=5` UMAP tuning sweep (3/5/10) against real data over time.
+- Adding `/run-batch` to any n8n schedule.
 
 ## 2026-11-11: split visual embedding out of discovery — code/tests shipped, n8n reactivation blocked
 
