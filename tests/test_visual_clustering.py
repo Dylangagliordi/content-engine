@@ -5,7 +5,7 @@ session (2026-10-31): visual and transcript clustering run as separate
 pipelines so real cluster quality from each can be compared independently
 before any fusion decision is made.
 """
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -181,3 +181,69 @@ def test_fetch_embeddings_scopes_to_one_niche_when_given():
     finally:
         _cleanup(target_handle)
         _cleanup(other_handle)
+
+
+# --- Supervised UMAP before HDBSCAN (2026-11-11 plan, Part 1) ---
+# Visual clustering is the weaker channel (4 insights vs. 25 from
+# transcript) — same fix as transcript_clustering, mirrored exactly;
+# see that test file's own comment block for the full rationale.
+
+def test_cluster_visual_calls_umap_with_y_before_hdbscan_on_its_output():
+    fake_rows = _fake_embeddings(MIN_SAMPLE_SIZE + 10)
+    manager = MagicMock()
+
+    fake_reduced = [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in fake_rows]
+    fake_umap_instance = MagicMock()
+    fake_umap_instance.fit_transform.return_value = fake_reduced
+    manager.umap_cls.return_value = fake_umap_instance
+
+    import numpy as np
+    fake_labels = np.array([0] * (len(fake_rows) // 2) + [1] * (len(fake_rows) - len(fake_rows) // 2))
+    fake_hdbscan_instance = MagicMock()
+    fake_hdbscan_instance.fit_predict.return_value = fake_labels
+    manager.hdbscan_cls.return_value = fake_hdbscan_instance
+
+    with patch("qualume.learn.visual_clustering._fetch_embeddings", return_value=fake_rows), \
+         patch("qualume.learn.visual_clustering.performance_vs_baseline") as mock_perf, \
+         patch("umap.UMAP", manager.umap_cls), \
+         patch("qualume.learn.visual_clustering.HDBSCAN", manager.hdbscan_cls):
+        mock_perf.return_value = {"ratio_to_median": 1.0}
+        cluster_visual(min_cluster_size=5)
+
+    fit_transform_call = next(c for c in manager.mock_calls if c[0] == "umap_cls().fit_transform")
+    fit_predict_call = next(c for c in manager.mock_calls if c[0] == "hdbscan_cls().fit_predict")
+    assert manager.mock_calls.index(fit_transform_call) < manager.mock_calls.index(fit_predict_call)
+
+    _, umap_args, umap_kwargs = fit_transform_call
+    assert "y" in umap_kwargs
+    assert len(umap_kwargs["y"]) == len(fake_rows)
+
+    _, hdbscan_args, _ = fit_predict_call
+    assert hdbscan_args[0] == fake_reduced
+
+
+def test_cluster_visual_still_works_end_to_end_with_real_umap():
+    fake_rows = _fake_embeddings(MIN_SAMPLE_SIZE + 10)
+
+    def fake_perf(item_id):
+        if item_id.startswith("item-a"):
+            return {"ratio_to_median": 3.0}
+        return {"ratio_to_median": 0.3}
+
+    with patch("qualume.learn.visual_clustering._fetch_embeddings", return_value=fake_rows), \
+         patch("qualume.learn.visual_clustering.performance_vs_baseline", side_effect=fake_perf):
+        result = cluster_visual(min_cluster_size=5)
+
+    assert "clusters" in result
+    assert "n_noise" in result
+
+
+def test_cluster_visual_passes_niche_through_unchanged_with_umap():
+    fake_rows = _fake_embeddings(MIN_SAMPLE_SIZE + 10)
+
+    with patch("qualume.learn.visual_clustering._fetch_embeddings", return_value=fake_rows) as mock_fetch, \
+         patch("qualume.learn.visual_clustering.performance_vs_baseline") as mock_perf:
+        mock_perf.return_value = {"ratio_to_median": 1.0}
+        cluster_visual(min_cluster_size=5, niche="zz_test_niche")
+
+    mock_fetch.assert_called_once_with(niche="zz_test_niche")

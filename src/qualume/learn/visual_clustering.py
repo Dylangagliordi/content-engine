@@ -12,6 +12,7 @@ SOURCE differs (visual_embeddings instead of transcript_embeddings).
 """
 from scipy import stats
 from sklearn.cluster import HDBSCAN
+import umap
 
 from qualume.learn.baseline import performance_vs_baseline
 
@@ -83,7 +84,13 @@ def cluster_visual(min_cluster_size: int = MIN_CLUSTER_SIZE_DEFAULT, niche: str 
 
     n_scored = len(item_ids)
 
-    labels = HDBSCAN(min_cluster_size=min_cluster_size).fit_predict(vectors)
+    # Supervised UMAP before HDBSCAN (2026-11-11 plan, Part 1) — see
+    # transcript_clustering.cluster_transcripts's own comment for the
+    # full rationale; identical fix, mirrored here for the visual
+    # (weaker) discovery channel.
+    y = [ratios[item_id] for item_id in item_ids]
+    reduced = umap.UMAP(n_components=5).fit_transform(vectors, y=y)
+    labels = HDBSCAN(min_cluster_size=min_cluster_size).fit_predict(reduced)
 
     n_noise = int((labels == -1).sum())
     real_cluster_ids = sorted(set(labels.tolist()) - {-1})

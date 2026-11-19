@@ -30,6 +30,7 @@ clusters that look like discovery but are mostly noise.
 """
 from scipy import stats
 from sklearn.cluster import HDBSCAN
+import umap
 
 from qualume.learn.baseline import performance_vs_baseline
 
@@ -121,7 +122,17 @@ def cluster_transcripts(min_cluster_size: int = MIN_CLUSTER_SIZE_DEFAULT, niche:
 
     n_scored = len(item_ids)
 
-    labels = HDBSCAN(min_cluster_size=min_cluster_size).fit_predict(vectors)
+    # Supervised UMAP before HDBSCAN (2026-11-11 plan, Part 1): fold each
+    # video's already-computed performance ratio into the embedding
+    # BEFORE clustering, so videos sharing a trait that CONSISTENTLY
+    # correlates with performance get pulled together and videos whose
+    # shared trait has erratic performance get pushed apart —
+    # mathematically, before HDBSCAN ever runs, not tested for only
+    # after the fact. n_components=5 is a starting value (not empirically
+    # tuned against real data yet) — see the plan's own "open questions".
+    y = [ratios[item_id] for item_id in item_ids]
+    reduced = umap.UMAP(n_components=5).fit_transform(vectors, y=y)
+    labels = HDBSCAN(min_cluster_size=min_cluster_size).fit_predict(reduced)
 
     n_noise = int((labels == -1).sum())
     real_cluster_ids = sorted(set(labels.tolist()) - {-1})

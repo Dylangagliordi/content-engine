@@ -249,3 +249,44 @@ def test_pooled_and_niche_keyed_saves_do_not_collide():
 
     assert has_saved_predictor("zz_test_coexist") is True
     assert has_saved_pooled_predictor() is True
+
+
+# --- Held-out metrics in meta.json (2026-11-11 plan, Part 2, Task 2.1) ---
+#
+# Today's meta.json has only trained_at/n_training_rows/niches_represented/
+# embedders_used — NO accuracy at all. `cat data/models/pooled_predictor.
+# meta.json` must answer "is this any good" without re-running training.
+
+def test_save_pooled_predictor_persists_held_out_metrics_when_present():
+    """train_ensemble's trained dict (not plain train_predictor's) now
+    carries held_out_r2/held_out_mae/n_test_rows — save_pooled_predictor
+    must persist them into the metadata sidecar."""
+    from qualume.learn.ensemble_models import train_ensemble
+    from qualume.learn.model_persistence import load_pooled_metadata, save_pooled_predictor
+
+    trained = train_ensemble(_pooled_rows(), min_sample_size=50, use_text_embeddings=False)
+    save_pooled_predictor(trained, n_training_rows=60,
+                           niches_represented=["fitness/workout content", "food/cooking/recipe content"])
+
+    meta = load_pooled_metadata()
+    assert meta["held_out_r2"] == trained["held_out_r2"]
+    assert meta["held_out_mae"] == trained["held_out_mae"]
+    assert meta["n_test_rows"] == trained["n_test_rows"]
+
+
+def test_save_pooled_predictor_metadata_degrades_gracefully_without_held_out_metrics():
+    """A plain train_predictor() dict (no held_out_r2 key at all — the
+    shape every existing test above in this file already uses) must
+    not crash save_pooled_predictor; the metadata should show None
+    rather than a fabricated number, same honest-gap discipline as
+    embedders_used."""
+    from qualume.learn.model_persistence import load_pooled_metadata, save_pooled_predictor
+
+    trained = train_predictor(_pooled_rows(), min_sample_size=50, use_text_embeddings=False)
+    save_pooled_predictor(trained, n_training_rows=60,
+                           niches_represented=["fitness/workout content", "food/cooking/recipe content"])
+
+    meta = load_pooled_metadata()
+    assert meta["held_out_r2"] is None
+    assert meta["held_out_mae"] is None
+    assert meta["n_test_rows"] is None

@@ -198,6 +198,16 @@ def save_pooled_predictor(trained: dict, n_training_rows: int, niches_represente
             "transcript": trained.get("transcript_embedder") is not None,
             "visual": trained.get("visual_embedder") is not None,
         },
+        # Held-out validation (2026-11-11, Part 2 Task 2.1): None when
+        # `trained` came from plain train_predictor() rather than
+        # train_ensemble() (no held-out split computed at all) — same
+        # honest-gap discipline as embedders_used above, never a
+        # fabricated accuracy number. `cat
+        # data/models/pooled_predictor.meta.json` now answers "is this
+        # any good" without re-running training.
+        "held_out_r2": trained.get("held_out_r2"),
+        "held_out_mae": trained.get("held_out_mae"),
+        "n_test_rows": trained.get("n_test_rows"),
     }
     pooled_metadata_path().write_text(json.dumps(meta, indent=2))
     logger.info("Saved pooled predictor to %s (n=%s, niches=%s)",
