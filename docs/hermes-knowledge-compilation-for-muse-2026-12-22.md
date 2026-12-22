@@ -23,6 +23,20 @@ module is SETTLED (new system, same machine); (2) exactly how Muse and Hermes ta
 other post-setup (Tailscale, shared MCP, something else) is NOT yet settled — treat Muse's
 VM framing as a proposal to evaluate, not a confirmed design.
 
+**Primary sources, for Muse to read directly rather than rely on this doc alone**: Qualume's
+full codebase/plans/docs are public at `github.com/Dylangagliordi/content-engine` (confirmed
+public this session, confirmed pushed — including this doc's companion,
+`qualume-full-architecture-overview-for-muse-2026-12-22.md`, and this doc itself, both in
+`docs/`). Dylan's course is public at `github.com/Dylangagliordi/data-ai-course-bundle`.
+Per Dylan's explicit instruction this session ("don't condense anything... leave out the
+part Muse could see itself on GitHub"), the companion Qualume doc's course-coverage section
+(§18.7) was rewritten to point at exact file paths rather than re-paraphrase them, since an
+earlier paraphrase was found to contain a real error (sourced from a stale planning brief,
+not the live repo). This doc (Part C) still lists Hermes-skill tooling details directly
+(reddrix, yt-dlp/social-video-metrics) because those live ONLY in Hermes's skill store, not
+in any repo Muse could otherwise read — same asymmetric-retention logic as the companion
+doc's §few-exclusive skill references.
+
 ---
 
 ## PART A — QUALUME, CONDENSED (full detail is a separate 88KB doc, this is the floor)
